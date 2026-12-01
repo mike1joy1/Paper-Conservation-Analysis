@@ -18,6 +18,7 @@ Thumbs.db
 build/
 dist/
 *.spec
+!main.spec
 
 # Test and analysis outputs
 .pytest_cache/
