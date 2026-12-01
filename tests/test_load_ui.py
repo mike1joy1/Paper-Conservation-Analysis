@@ -107,7 +107,7 @@ def test_analysis_settings_are_grouped_by_comparison_type(window):
 
 
 def test_analysis_settings_scroll_background_is_transparent(window):
-    scroll = window.analysis_options_tab.findChild(QScrollArea)
+    scroll = window.analysis_options_tab.findChild(QScrollArea, "settingsScrollArea")
     parent = scroll.parentWidget()
     parent_palette = parent.palette()
     parent_palette.setColor(QPalette.Window, QColor("#43a54e"))
@@ -126,6 +126,61 @@ def test_analysis_settings_scroll_background_is_transparent(window):
     gap = scroll.viewport().mapTo(window, QPoint(1, first_group.y() + first_group.height() + 4))
     assert not content.autoFillBackground()
     assert window.grab().toImage().pixelColor(gap) == QColor("#43a54e")
+
+
+@pytest.mark.parametrize(
+    ("tab_name", "control_name"),
+    [
+        ("load_tab", "upload_button"),
+        ("mask_tab", "mask_border_slider"),
+        ("check_alignment_tab", "overlay_button"),
+        ("analysis_options_tab", "heatmap_grid_slider_y"),
+        ("image_results_tab", "heatmap_absolute_checkbox"),
+    ],
+)
+def test_tab_settings_scroll_transparently_and_keep_controls_accessible(window, tab_name, control_name):
+    tab = getattr(window, tab_name)
+    scroll = tab.findChild(QScrollArea, "settingsScrollArea")
+    control = getattr(window, control_name)
+    assert scroll is not None
+    assert scroll.widget().isAncestorOf(control)
+    assert not scroll.viewport().autoFillBackground()
+    assert not scroll.widget().autoFillBackground()
+
+    parent = scroll.parentWidget()
+    parent_palette = parent.palette()
+    parent_palette.setColor(QPalette.Window, QColor("#43a54e"))
+    parent.setPalette(parent_palette)
+    parent.setAutoFillBackground(True)
+    content = scroll.widget()
+    content_palette = content.palette()
+    content_palette.setColor(QPalette.Window, QColor("#be1261"))
+    content.setPalette(content_palette)
+    window.tab_widget.setTabEnabled(window.tab_widget.indexOf(tab), True)
+    window.tab_widget.setCurrentWidget(tab)
+    window.resize(1200, 1000)
+    window.show()
+    QApplication.processEvents()
+    first_group = content.layout().itemAt(0).widget()
+    gap = scroll.viewport().mapTo(window, QPoint(1, first_group.y() + first_group.height() + 4))
+    assert window.grab().toImage().pixelColor(gap) == QColor("#43a54e")
+
+    window.resize(900, 200)
+    QApplication.processEvents()
+    assert scroll.verticalScrollBar().maximum() > 0
+    scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+    QApplication.processEvents()
+    assert content.y() < 0
+
+
+def test_tab_actions_remain_outside_settings_scroll(window):
+    for tab, buttons in (
+        (window.load_tab, (window.load_images_button, window.cancel_load_button)),
+        (window.mask_tab, (window.generate_all_masks_button, window.cancel_mask_batch_button)),
+        (window.analysis_options_tab, (window.analyze_button, window.cancel_analysis_button)),
+    ):
+        scroll = tab.findChild(QScrollArea, "settingsScrollArea")
+        assert all(not scroll.isAncestorOf(button) for button in buttons)
 
 
 def test_image_configuration_radios_are_compact(window):

@@ -5,6 +5,7 @@ and cropped before they reach this application, and the app focuses on the
 scientific comparison and report generation.
 """
 
+import math
 import os
 import sys
 import traceback
@@ -14,7 +15,7 @@ from threading import Event
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import binary_erosion
+from scipy.ndimage import binary_erosion, distance_transform_edt
 
 # Add the source tree to the import path so the app can import the package.
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -23,13 +24,13 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QSize, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QFontDatabase
+from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFontDatabase
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QColorDialog,
     QCheckBox,
-    QDoubleSpinBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -57,16 +58,24 @@ from PySide6.QtWidgets import (
 )
 
 from paperdiff.image_state import analysis_options, image_data_colour, mask_to_colour_image
-from paperdiff.heatmaps import CHANNEL_METRICS, HEATMAP_METRICS, calculate_heatmaps, render_heatmap
+from paperdiff.heatmaps import (
+    CHANNEL_METRICS, HEATMAP_METRICS, HEATMAP_PALETTES,
+    calculate_heatmaps, heatmap_value_bounds, render_heatmap,
+)
 from paperdiff.loading import load_image
 from paperdiff.stats import verdict_for_region
-from paperdiff.workflow import describe_region_change, image_analysis
+from paperdiff.workflow import describe_region_change, heatmap_report_statistics, image_analysis
 
 
-CANCEL_BUTTON_STYLE = (
-    "QPushButton { background-color: #b3261e; color: white; }"
-    "QPushButton:hover:enabled { background-color: #c83d34; }"
-)
+# Each status specifies a colour and whether its circle is filled.
+TAB_STATUS_STYLES: dict[str, tuple[str, bool]] = {
+    "unavailable": ("#808080", False),
+    "incomplete":  ("#d47716", False),
+    "skipped":     ("#2e9e44", False),
+    "complete":    ("#2e9e44", True),
+    "in_progress": ("#287ac2", True),
+    "out_of_date": ("#d47716", True),
+}
 
 
 def _as_bool_mask(mask):
@@ -226,6 +235,7 @@ class AnalysisThread(QThread):
         self.result = None
         self.heatmaps = {}
         self.heatmap_masks = None
+        self.heatmap_statistics = {}
         self.error = None
         self.cancel_requested = Event()
         self.use_intersection = len(images) > 1 and self.options.use_masks and self.options.intersection_mask
@@ -238,6 +248,7 @@ class AnalysisThread(QThread):
             metrics = set(self.options.heatmap_metrics)
             self.total_tasks += len(metrics) + int(bool(metrics & set(HEATMAP_METRICS[:2] + HEATMAP_METRICS[6:9])))
             self.total_tasks += int(bool(metrics & set(HEATMAP_METRICS[2:6] + HEATMAP_METRICS[9:12])))
+            self.total_tasks += 1
         self.current_task = 0
 
     def _start_task(self, description):
@@ -276,6 +287,11 @@ class AnalysisThread(QThread):
                         _as_bool_mask(self.options.int_paper_mask),
                         _as_bool_mask(self.options.int_ink_mask),
                     )
+                self._start_task("Summarising heatmap statistics")
+                self.heatmap_statistics = heatmap_report_statistics(
+                    self.before_images, self.after_images, self.options, self.heatmap_masks,
+                    self.result, check_cancelled=self._check_cancelled,
+                )
             self._check_cancelled()
         except AnalysisCancelled:
             self.result = None
@@ -329,12 +345,13 @@ class ZoomableLabel(QLabel):
 
     clicked = Signal()
 
-    def __init__(self, text=""):
+    def __init__(self, text="", minimum_fit_ratio=1.0):
         """Initialise the preview image, viewport, zoom, and pan state."""
         super().__init__(text)
         self._base_pixmap = QPixmap()
         self._zoom_factor = 1.0
         self._auto_fit_zoom = True
+        self._minimum_fit_ratio = minimum_fit_ratio
         self._fixed_viewport = QSize(320, 240)
         self._pan_x = 0.0
         self._pan_y = 0.0
@@ -452,7 +469,7 @@ class ZoomableLabel(QLabel):
         if viewport.width() <= 0 or viewport.height() <= 0:
             viewport = self._base_pixmap.size()
 
-        minimum_zoom = self._fit_zoom_for_viewport(viewport)
+        minimum_zoom = self._fit_zoom_for_viewport(viewport) * self._minimum_fit_ratio
         self._zoom_factor = max(minimum_zoom, min(12.0, self._zoom_factor))
         self._pan_x, self._pan_y = self._clamp_pan(viewport, max(1, int(self._base_pixmap.width() * self._zoom_factor)), max(1, int(self._base_pixmap.height() * self._zoom_factor)))
         super().setPixmap(self._render_centered_pixmap(self._base_pixmap, viewport))
@@ -469,11 +486,11 @@ class ZoomableLabel(QLabel):
 
         old_zoom = self._zoom_factor
         delta = event.angleDelta().y()
-        fit_zoom = self._fit_zoom_for_viewport()
+        minimum_zoom = self._fit_zoom_for_viewport() * self._minimum_fit_ratio
         if delta > 0:
-            new_zoom = min(12.0, max(fit_zoom, old_zoom * 1.15))
+            new_zoom = min(12.0, max(minimum_zoom, old_zoom * 1.15))
         elif delta < 0:
-            new_zoom = max(fit_zoom, old_zoom * 0.85)
+            new_zoom = max(minimum_zoom, old_zoom * 0.85)
         else:
             return
 
@@ -509,6 +526,34 @@ class ZoomableLabel(QLabel):
         self._zoom_factor = 1.0
         self._pan_x = 0.0
         self._pan_y = 0.0
+        super().clear()
+
+
+class HeatmapPreview(ZoomableLabel):
+    """A zoomable heatmap with statistics fixed over the viewport."""
+
+    def __init__(self):
+        super().__init__("No per-pixel heatmaps available.", minimum_fit_ratio=0.05)
+        self.statistics_label = QLabel()
+        self.statistics_label.setTextFormat(Qt.PlainText)
+        self.statistics_label.setWordWrap(True)
+        self.statistics_label.setMaximumWidth(360)
+        self.statistics_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.statistics_label.setStyleSheet(
+            "background: rgba(0, 0, 0, 190); color: white; border: none; padding: 6px;"
+        )
+        self.statistics_label.setToolTip(
+            "Report statistics for the selected region. Channel changes remain signed; "
+            "colour distances compare the region's mean colours."
+        )
+        self.statistics_label.hide()
+        overlay = QVBoxLayout(self)
+        overlay.setContentsMargins(8, 8, 8, 8)
+        overlay.addStretch()
+        overlay.addWidget(self.statistics_label, alignment=Qt.AlignRight | Qt.AlignBottom)
+
+    def clear(self):
+        self.statistics_label.hide()
         super().clear()
 
 
@@ -875,12 +920,93 @@ class ImageCardWidget(QFrame):
         return NoOp()
 
 
+class TabStatusIndicator(QWidget):
+    """Draw a tab status as a filled or outlined circle."""
+
+    def __init__(self):
+        super().__init__()
+        self._state = "unavailable"
+        self.setFixedSize(14, 14)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def set_status(self, state, description):
+        self.setAccessibleName(description)
+        if self._state != state:
+            self._state = state
+            self.update()
+
+    def paintEvent(self, event):
+        colour_name, filled = TAB_STATUS_STYLES[self._state]
+        colour = QColor(colour_name)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(colour)
+        pen.setWidthF(1.5)
+        painter.setPen(pen)
+        if filled:
+            painter.setBrush(colour)
+        else:
+            painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(QRectF(2, 2, 10, 10))
+
+
 class AnalysisTabBar(QTabBar):
     def initStyleOption(self, option: QStyleOptionTab, tab_index: int):
         """Suppress hover styling for disabled tabs."""
         super().initStyleOption(option, tab_index)
         if not self.isTabEnabled(tab_index):
             option.state &= ~QStyle.StateFlag.State_MouseOver
+
+
+class ClickableSymbol(QLabel):
+    clicked = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+
+class PreviewSelectorScrollArea(QScrollArea):
+    """Scroll the preview selector horizontally using a mouse wheel or trackpad."""
+
+    def __init__(self):
+        super().__init__()
+        self._wheel_remainder = 0.0
+
+    def wheelEvent(self, event):
+        scrollbar = self.horizontalScrollBar()
+        if scrollbar.maximum() == scrollbar.minimum():
+            super().wheelEvent(event)
+            return
+        pixel_delta = event.pixelDelta()
+        angle_delta = event.angleDelta()
+        if not pixel_delta.isNull():
+            delta = pixel_delta.x() or pixel_delta.y()
+        else:
+            delta = (angle_delta.x() or angle_delta.y()) * scrollbar.singleStep() * 3 / 120
+        if not delta:
+            super().wheelEvent(event)
+            return
+        self._wheel_remainder += delta
+        whole_pixels = int(self._wheel_remainder)
+        self._wheel_remainder -= whole_pixels
+        scrollbar.setValue(scrollbar.value() - whole_pixels)
+        event.accept()
 
 
 class MainWindow(QMainWindow):
@@ -908,11 +1034,17 @@ class MainWindow(QMainWindow):
         self._close_after_mask_batch = False
         self._analysis_thread = None
         self._close_after_analysis = False
+        self._progress_thread = None
+        self._progress_cancel = None
         self._alignment_tab_visited = False
+        self._alignment_reviewed = False
+        self._analysis_snapshot = None
+        self._mask_revision = 0
+        self._analysis_mask_revision = 0
         self.heatmaps = {}
         self.heatmap_masks = None
         self.current_heatmap = None
-        self.heatmap_colours = [QColor("blue"), QColor("red")]
+        self._heatmap_options = copy(self.analysis_options)
         
         # New dynamic image selection model
         self.loaded_images = {}  # {image_id: {"path": str, "pixmap": QPixmap, "is_before": bool, "is_after": bool}}
@@ -930,7 +1062,53 @@ class MainWindow(QMainWindow):
         self.tab_widget.setStyleSheet(
             "QTabBar::tab:disabled { color: #808080; }"
         )
-        self.setCentralWidget(self.tab_widget)
+
+        # Create central widget with tab widget and unified progress bar at bottom
+        central_widget = QWidget()
+        central_layout = QVBoxLayout(central_widget)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self.tab_widget, 1)
+        
+        # Add unified progress bar and status at the bottom
+        bottom_widget = QWidget()
+        bottom_layout = QHBoxLayout(bottom_widget)
+        bottom_layout.setContentsMargins(5, 3, 5, 3)
+        bottom_layout.setSpacing(10)
+        self.loaded_count_label = QLabel("Before: 0 | After: 0")
+        bottom_layout.addWidget(self.loaded_count_label)
+        bottom_layout.addStretch(1)
+        
+        self.unified_progress_label = QLabel("")
+        self.unified_progress_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.unified_progress_label.setMinimumWidth(300)
+        bottom_layout.addWidget(self.unified_progress_label)
+        
+        self.unified_progress_bar = QProgressBar()
+        self.unified_progress_bar.setRange(0, 100)
+        self.unified_progress_bar.setValue(0)
+        self.unified_progress_bar.setFixedWidth(250)
+        bottom_layout.addWidget(self.unified_progress_bar)
+        self.unified_progress_bar.hide()
+
+        self.cancel_progress_button = QPushButton("✕")
+        self.cancel_progress_button.setToolTip("Cancel the current process")
+        self.cancel_progress_button.setFlat(True)
+        self.cancel_progress_button.setFixedSize(24, 24)
+        self.cancel_progress_button.setStyleSheet(
+            "QPushButton { border: none; background: transparent; color: #b3261e; "
+            "font-size: 16px; font-weight: bold; }"
+            "QPushButton:hover:enabled { color: #c83d34; }"
+            "QPushButton:disabled { color: #808080; }"
+        )
+        self.cancel_progress_button.clicked.connect(self._cancel_progress)
+        self.cancel_progress_button.setEnabled(False)
+        bottom_layout.addWidget(self.cancel_progress_button)
+        self.cancel_progress_button.hide()
+
+        bottom_widget.setFixedHeight(30)
+        central_layout.addWidget(bottom_widget)
+        self.setCentralWidget(central_widget)
 
         self.load_tab = self._create_load_tab()
         self.mask_tab = self._create_mask_tab()
@@ -938,11 +1116,16 @@ class MainWindow(QMainWindow):
         self.analysis_options_tab = self._create_analysis_options_tab()
         self.image_results_tab = self._create_image_results_tab()
 
-        self.tab_widget.addTab(self.load_tab, "1) Load images")
-        self.tab_widget.addTab(self.mask_tab, "2) Mask")
-        self.tab_widget.addTab(self.check_alignment_tab, "3) Check alignment")
-        self.tab_widget.addTab(self.analysis_options_tab, "4) Analysis")
-        self.tab_widget.addTab(self.image_results_tab, "5) Image results")
+        self.tab_widget.addTab(self.load_tab, "Load images")
+        self.tab_widget.addTab(self.mask_tab, "Mask")
+        self.tab_widget.addTab(self.check_alignment_tab, "Align")
+        self.tab_widget.addTab(self.analysis_options_tab, "Analysis")
+        self.tab_widget.addTab(self.image_results_tab, "Heatmap")
+        self._tab_status_indicators = {}
+        for index in range(self.tab_widget.count()):
+            indicator = TabStatusIndicator()
+            self.tab_widget.tabBar().setTabButton(index, QTabBar.LeftSide, indicator)
+            self._tab_status_indicators[self.tab_widget.widget(index)] = indicator
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
 
         self._base_tab_tooltips = dict((
@@ -956,7 +1139,7 @@ class MainWindow(QMainWindow):
             self.tab_widget.setTabToolTip(self.tab_widget.indexOf(tab), tooltip)
 
         for index in range(1, self.tab_widget.count()):
-            self.tab_widget.setTabEnabled(index, False)
+            self._set_tab_content_enabled(self.tab_widget.widget(index), False)
 
         self._base_control_tooltips = {
             widget: widget.toolTip()
@@ -964,8 +1147,45 @@ class MainWindow(QMainWindow):
             for widget in tab.findChildren(QWidget)
             if widget.toolTip()
         }
+        for checkbox in self.analysis_settings_group.findChildren(QCheckBox):
+            checkbox.toggled.connect(self._refresh_tab_statuses)
+        for line_edit in self.analysis_settings_group.findChildren(QLineEdit):
+            line_edit.editingFinished.connect(self._refresh_tab_statuses)
+        for slider in self.analysis_settings_group.findChildren(QSlider):
+            slider.valueChanged.connect(self._refresh_tab_statuses)
+        self.alignment_checkbox.toggled.connect(self._refresh_tab_statuses)
         self._refresh_disabled_tooltips()
         self._refresh_preview_box_sizes()
+
+    def _begin_progress(self, thread, cancel, text):
+        """Display and enable cancellation for the most recently started process."""
+        self._progress_thread = thread
+        self._progress_cancel = cancel
+        self.unified_progress_bar.setValue(0)
+        self.unified_progress_label.setText(text)
+        self.cancel_progress_button.setEnabled(True)
+        self.unified_progress_bar.show()
+        self.cancel_progress_button.show()
+
+    def _cancel_progress(self):
+        """Request cancellation of the process currently displayed."""
+        if self._progress_cancel is not None:
+            self.cancel_progress_button.setEnabled(False)
+            self._progress_cancel()
+
+    def _finish_progress(self, thread):
+        """Hide progress controls when the displayed process has finished."""
+        if self._progress_thread is thread:
+            self._progress_cancel = None
+            self.cancel_progress_button.setEnabled(False)
+            self.cancel_progress_button.hide()
+            self.unified_progress_bar.hide()
+
+    def _set_tab_content_enabled(self, tab, enabled):
+        """Enable a tab's contents without disabling its navigation header."""
+        tab.setEnabled(enabled)
+        if enabled and tab is self.check_alignment_tab and self.tab_widget.currentWidget() is tab:
+            self._on_tab_changed(self.tab_widget.currentIndex())
 
     def _disabled_tab_reason(self, tab):
         """Describe why a workflow tab is unavailable."""
@@ -973,9 +1193,7 @@ class MainWindow(QMainWindow):
             return "image loading is in progress"
         if self._analysis_thread is not None:
             return "analysis is in progress"
-        if tab is self.image_results_tab and self.tab_widget.isTabEnabled(
-            self.tab_widget.indexOf(self.mask_tab)
-        ):
+        if tab is self.image_results_tab and self.mask_tab.isEnabled():
             return "analysis must be completed first"
         return "images must be loaded first"
 
@@ -983,10 +1201,8 @@ class MainWindow(QMainWindow):
         """Describe the current prerequisite for a disabled control."""
         if hasattr(self, 'normal_map_radio') and widget is self.normal_map_radio:
             return "normal map analysis is not yet available"
-        if hasattr(self, 'cancel_load_button') and widget is self.cancel_load_button:
-            return "cancellation is in progress"
-        if hasattr(self, 'cancel_analysis_button') and widget is self.cancel_analysis_button:
-            return "cancellation is in progress"
+        if hasattr(self, 'auto_align_button') and widget is self.auto_align_button:
+            return "automatic alignment is not yet available"
         if self._loading_thread is not None:
             return "image loading is in progress"
         if self._analysis_thread is not None:
@@ -994,7 +1210,7 @@ class MainWindow(QMainWindow):
 
         # Check for alignment and card widgets (old system compatibility)
         for tab in self._base_tab_tooltips:
-            if tab.isAncestorOf(widget) and not self.tab_widget.isTabEnabled(self.tab_widget.indexOf(tab)):
+            if tab.isAncestorOf(widget) and not tab.isEnabled():
                 return self._disabled_tab_reason(tab)
 
         if hasattr(self, 'load_images_button') and widget is self.load_images_button:
@@ -1018,6 +1234,9 @@ class MainWindow(QMainWindow):
             if not self._images_have_identical_resolution():
                 return "images must have the same resolution"
             return "enable Combined mask or turn off Use masks"
+
+        if hasattr(self, 'heatmap_group_checkboxes') and widget in self.heatmap_group_checkboxes.values():
+            return "enable Per-pixel comparison first"
         
         if (self.mask_tab.isAncestorOf(widget) or (hasattr(self, 'use_masks_checkbox') and widget is self.use_masks_checkbox)) and hasattr(self, 'use_mask_checkbox') and not self.use_mask_checkbox.isChecked():
             return "enable Use mask on the Mask tab first"
@@ -1044,15 +1263,80 @@ class MainWindow(QMainWindow):
         
         return "unavailable"
 
+    def _refresh_tab_statuses(self, *_args):
+        """Describe workflow progress without implying that alignment was verified."""
+        if not hasattr(self, "_base_tab_tooltips"):
+            return
+
+        selected = {
+            image_id for image_id, data in self.loaded_images.items()
+            if data["is_before"] or data["is_after"]
+        }
+        keys = self._active_image_keys()
+        stale = self._analysis_snapshot is not None and (
+            self._analysis_snapshot != self.analysis_options.to_dict()
+            or (self._analysis_snapshot["use_masks"]
+                and self._analysis_mask_revision != self._mask_revision)
+        )
+
+        statuses = {}
+        if self._loading_thread is not None:
+            statuses[self.load_tab] = ("in_progress", "In progress: adding or loading images")
+        elif not self.load_tab.isEnabled():
+            statuses[self.load_tab] = ("unavailable", "Unavailable: " + self._disabled_tab_reason(self.load_tab))
+        elif self._before_ids() and selected.issubset(self.images):
+            statuses[self.load_tab] = ("complete", "Complete: selected images are loaded")
+        else:
+            statuses[self.load_tab] = ("incomplete", "Incomplete: load a before image and any other selected images")
+
+        for tab in (self.mask_tab, self.check_alignment_tab, self.analysis_options_tab, self.image_results_tab):
+            if tab is self.mask_tab and self._mask_thread is not None:
+                statuses[tab] = ("in_progress", "In progress: processing masks")
+            elif tab is self.analysis_options_tab and self._analysis_thread is not None:
+                statuses[tab] = ("in_progress", "In progress: running analysis")
+            elif not tab.isEnabled():
+                statuses[tab] = ("unavailable", "Unavailable: " + self._disabled_tab_reason(tab))
+            elif tab is self.mask_tab:
+                if not self.use_mask_checkbox.isChecked():
+                    statuses[tab] = ("skipped", "Skipped: masks are not enabled")
+                elif all(
+                    self.images[key].masks_exists.get("paper") and self.images[key].masks_exists.get("ink")
+                    for key in keys
+                ):
+                    statuses[tab] = ("complete", "Complete: paper and ink masks are prepared for all loaded images")
+                else:
+                    statuses[tab] = ("incomplete", "Incomplete: prepare masks for all loaded images")
+            elif tab is self.check_alignment_tab:
+                if len(keys) < 2:
+                    statuses[tab] = ("skipped", "Skipped: alignment comparison needs at least two images")
+                elif self._alignment_reviewed:
+                    statuses[tab] = ("complete", "Viewed: alignment has not been automatically verified")
+                else:
+                    statuses[tab] = ("incomplete", "Incomplete: view the alignment preview")
+            elif tab is self.analysis_options_tab:
+                if self._analysis_snapshot is None:
+                    statuses[tab] = ("incomplete", "Incomplete: analysis has not been run")
+                elif stale:
+                    statuses[tab] = ("out_of_date", "Out of date: run analysis again after changes")
+                else:
+                    statuses[tab] = ("complete", "Complete: analysis has been run")
+            elif stale:
+                statuses[tab] = ("out_of_date", "Out of date: run analysis again after changes")
+            elif self.heatmaps:
+                statuses[tab] = ("complete", "Complete: heatmaps are available")
+            else:
+                statuses[tab] = ("skipped", "Skipped: no per-pixel heatmaps were produced")
+
+        for tab, (state, status) in statuses.items():
+            index = self.tab_widget.indexOf(tab)
+            self._tab_status_indicators[tab].set_status(state, status)
+            self.tab_widget.setTabToolTip(index, f"{self._base_tab_tooltips[tab]} Status: {status}.")
+
     def _refresh_disabled_tooltips(self):
         """Append or remove disabled-state explanations on controls and tabs."""
         if not hasattr(self, "_base_control_tooltips"):
             return
-        for tab, tooltip in self._base_tab_tooltips.items():
-            index = self.tab_widget.indexOf(tab)
-            if not self.tab_widget.isTabEnabled(index):
-                tooltip = f"{tooltip} ({self._disabled_tab_reason(tab)})"
-            self.tab_widget.setTabToolTip(index, tooltip)
+        self._refresh_tab_statuses()
         for widget, tooltip in self._base_control_tooltips.items():
             if not widget.isEnabled():
                 tooltip = f"{tooltip} ({self._disabled_control_reason(widget)})"
@@ -1067,17 +1351,21 @@ class MainWindow(QMainWindow):
         """Defer closing until any loading or analysis worker has finished."""
         if self._loading_thread is not None:
             self._close_after_loading = True
-            self.load_status_label.setText("Loading is finishing; the window will close when it is done.")
+            if self._progress_thread is self._loading_thread:
+                self.unified_progress_label.setText("Loading is finishing; the window will close when it is done.")
             event.ignore()
             return
         if self._analysis_thread is not None:
             self._close_after_analysis = True
-            self.analysis_progress_label.setText("Analysis is finishing; the window will close when it is done.")
+            if self._progress_thread is self._analysis_thread:
+                self.unified_progress_label.setText("Analysis is finishing; the window will close when it is done.")
             event.ignore()
             return
         if self._mask_thread is not None:
             self._close_after_mask_batch = True
             self._mask_thread.cancel_requested.set()
+            if self._progress_thread is self._mask_thread:
+                self.unified_progress_label.setText("Mask processing is finishing; the window will close when it is done.")
             self.mask_progress_label.setText("Mask processing is finishing; the window will close when it is done.")
             event.ignore()
             return
@@ -1293,12 +1581,11 @@ class MainWindow(QMainWindow):
     def _invalidate_analysis(self):
         """Disable everything downstream of image loading until a complete set is loaded."""
         self.analyze_button.setEnabled(False)
-        self.analysis_progress_bar.setValue(0)
-        self.analysis_progress_label.setText("Load the selected images before analysis.")
         self.report.clear()
         self._set_heatmap_results({}, None)
         for tab in (self.mask_tab, self.check_alignment_tab, self.analysis_options_tab, self.image_results_tab):
-            self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), False)
+            self._set_tab_content_enabled(tab, False)
+        self._refresh_disabled_tooltips()
 
     def _refresh_card_loaded_state(self):
         """Show the green border on cards whose images are currently loaded."""
@@ -1317,6 +1604,8 @@ class MainWindow(QMainWindow):
 
     def _publish_loaded_state(self):
         """Refresh every tab from the loaded images; the downstream tabs unlock once a before image is loaded."""
+        self._alignment_reviewed = False
+        self._analysis_snapshot = None
         for image_id in list(self.images):
             data = self.loaded_images.get(image_id)
             if data is None or not (data["is_before"] or data["is_after"]):
@@ -1330,9 +1619,8 @@ class MainWindow(QMainWindow):
         self._rebuild_alignment_buttons()
         self.report.clear()
         self._set_heatmap_results({}, None)
-        self.analysis_progress_bar.setValue(0)
         for tab in (self.image_results_tab,):
-            self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), False)
+            self._set_tab_content_enabled(tab, False)
         if not self._images_ready():
             self._invalidate_analysis()
             self._display_alignment_image()
@@ -1343,9 +1631,9 @@ class MainWindow(QMainWindow):
         self._display_alignment_image()
         self.status_label.setText("Images loaded. Run the analysis to create a report.")
         self.analyze_button.setEnabled(True)
-        self.analysis_progress_label.setText("Ready to analyse.")
         for tab in (self.mask_tab, self.check_alignment_tab, self.analysis_options_tab):
-            self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), True)
+            self._set_tab_content_enabled(tab, True)
+        self._refresh_disabled_tooltips()
 
     def _unload_card(self, image_id):
         """Unload an image (for example when it is removed or unticked); the others keep their data."""
@@ -1377,7 +1665,7 @@ class MainWindow(QMainWindow):
             return
         pending = [i for i in selected if i not in self.images]
         if not pending:
-            self.load_status_label.setText("All selected images are already loaded.")
+            QMessageBox.information(self, "Load images", "All selected images are already loaded.")
             return
         self._start_loading(pending, "Loading images...")
 
@@ -1387,21 +1675,20 @@ class MainWindow(QMainWindow):
         paths = {image_id: self.loaded_images[image_id]["path"] for image_id in self._pending_ids}
 
         for index in range(1, self.tab_widget.count()):
-            self.tab_widget.setTabEnabled(index, False)
+            self._set_tab_content_enabled(self.tab_widget.widget(index), False)
         self._lock_load_controls()
-        self.load_progress_bar.setValue(0)
-        self.load_status_label.setText(status_text)
 
         default_colours = image_data_colour("default").reference_colours
         reference_colours = {key: dict(default_colours) for key in paths}
         self._loading_thread = ImageLoadingThread(paths, reference_colours, self)
+        self._begin_progress(self._loading_thread, self.cancel_loading, status_text)
         self._loading_thread.progress.connect(self._load_progress)
         self._loading_thread.finished.connect(self._load_finished)
         self._loading_thread.start()
         self._refresh_disabled_tooltips()
 
     def _lock_load_controls(self):
-        """Grey out the load tab while a background task runs, leaving only the cancel button active."""
+        """Grey out the load tab while a background task runs."""
         self.upload_button.setEnabled(False)
         self.remove_unselected_button.setEnabled(False)
         self.remove_unloaded_button.setEnabled(False)
@@ -1413,9 +1700,6 @@ class MainWindow(QMainWindow):
             card.before_checkbox.setEnabled(False)
             card.after_checkbox.setEnabled(False)
             card.remove_button.setEnabled(False)
-        self.cancel_load_button.setEnabled(True)
-        self.cancel_load_button.setText("Cancel loading")
-        self.cancel_load_button.show()
 
     def _file_name_for(self, image_id):
         """Return the file name of an uploaded image for status messages."""
@@ -1428,10 +1712,9 @@ class MainWindow(QMainWindow):
         if self._loading_thread is None:
             return
         self._loading_thread.cancel_requested.set()
-        self.cancel_load_button.setEnabled(False)
-        self.cancel_load_button.setText("Cancelling...")
-        self.load_status_label.setText("Cancelling image loading...")
-        self._refresh_disabled_tooltips()
+        if self._progress_thread is self._loading_thread:
+            self.cancel_progress_button.setEnabled(False)
+            self.unified_progress_label.setText("Cancelling image loading...")
         self._refresh_disabled_tooltips()
 
     @Slot(int, int, str, str)
@@ -1439,9 +1722,10 @@ class MainWindow(QMainWindow):
         """Display the current image and estimated midpoint progress."""
         if self._loading_thread is not None and self._loading_thread.cancel_requested.is_set():
             return
-        self.load_progress_bar.setValue(((2 * current - 1) * 100 + total) // (2 * total))
         suffix = " (closing when finished)" if self._close_after_loading else ""
-        self.load_status_label.setText(f"{description} ({current}/{total}).{suffix}")
+        if self._progress_thread is self._loading_thread:
+            self.unified_progress_bar.setValue(((2 * current - 1) * 100 + total) // (2 * total))
+            self.unified_progress_label.setText(f"{description} ({current}/{total}).{suffix}")
 
     def _load_finished(self):
         """Publish successfully loaded images or restore controls after cancellation or failure."""
@@ -1449,17 +1733,19 @@ class MainWindow(QMainWindow):
         self._loading_thread = None
         self.upload_button.setEnabled(True)
         self._update_load_tab_state()
-        self.cancel_load_button.hide()
         try:
             if thread.error is not None:
-                self.load_status_label.setText("Loading failed. Check the selected files and try again.")
+                if self._progress_thread is thread:
+                    self.unified_progress_label.setText("Loading failed. Check the selected files and try again.")
+                self._finish_progress(thread)
                 QMessageBox.critical(
                     self, "Image loading failed", f"Unable to load {self._file_name_for(thread.current_key)}:\n{thread.error}"
                 )
                 self._restore_if_ready()
                 return
             if thread.cancel_requested.is_set():
-                self.load_status_label.setText("Image loading cancelled.")
+                if self._progress_thread is thread:
+                    self.unified_progress_label.setText("Image loading cancelled.")
                 self._restore_if_ready()
                 return
 
@@ -1475,13 +1761,16 @@ class MainWindow(QMainWindow):
                     QPixmap.fromImage(thread.previews[image_id]),
                     str(image_path.with_name(f"{image_path.stem}_mask.png")),
                 )
-            self.load_progress_bar.setValue(100)
+            if self._progress_thread is thread:
+                self.unified_progress_bar.setValue(100)
+                self.unified_progress_label.setText("Image loading complete.")
             self._publish_loaded_state()
             if not self._images_ready():
-                self.load_status_label.setText("Image loaded. Load at least one before image to continue.")
+                if self._progress_thread is thread:
+                    self.unified_progress_label.setText("Image loaded. Load at least one before image to continue.")
                 return
-            self.load_status_label.setText(f"Images loaded ({len(self.images)}/{len(self.images)}).")
         finally:
+            self._finish_progress(thread)
             self._refresh_disabled_tooltips()
             thread.deleteLater()
             if self._close_after_loading:
@@ -1496,9 +1785,59 @@ class MainWindow(QMainWindow):
         self._publish_loaded_state()
 
     def _split_tab(self, page):
-        """Lay out a tab as a fixed 250 px settings column on the left and content on the right."""
+        """Lay out a full-width action bar above settings and framed content."""
         page.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        columns = QHBoxLayout(page)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(0)
+        action_bar = QFrame()
+        action_bar.setObjectName("workflowActionBar")
+        action_bar.setMinimumHeight(42)
+        palette = self.palette()
+        button_colour = palette.button().color()
+        highlight_colour = palette.highlight().color()
+        window_colour = palette.window().color()
+        text_colour = palette.windowText().color()
+
+        def blend(base, overlay, amount):
+            return QColor(*(
+                round(a * (1 - amount) + b * amount)
+                for a, b in zip(base.getRgb()[:3], overlay.getRgb()[:3])
+            )).name()
+
+        primary_background = blend(button_colour, highlight_colour, 0.4)
+        primary_border = blend(button_colour, highlight_colour, 0.6)
+        disabled_text = blend(window_colour, text_colour, 0.65)
+        action_bar.setStyleSheet(
+            "QFrame#workflowActionBar { background: palette(alternate-base); "
+            "border-bottom: 1px solid palette(mid); }"
+            "QFrame#workflowActionBar QPushButton { background: palette(button); "
+            "border: 1px solid palette(mid); border-radius: 4px; padding: 4px 12px; "
+            "min-width: 110px; max-width: 110px; font-weight: 600; }"
+            "QFrame#workflowActionBar QPushButton:hover:enabled { border-color: palette(highlight); }"
+            "QFrame#workflowActionBar QPushButton:focus:enabled { border: 2px solid palette(highlight); }"
+            "QFrame#workflowActionBar QPushButton:pressed:enabled { background: palette(midlight); }"
+            "QFrame#workflowActionBar QPushButton[primaryAction=\"true\"]:enabled { "
+            f"background: {primary_background}; color: palette(button-text); "
+            f"border-color: {primary_border}; }}"
+            "QFrame#workflowActionBar QPushButton[primaryAction=\"true\"]:hover:enabled, "
+            "QFrame#workflowActionBar QPushButton[primaryAction=\"true\"]:focus:enabled { "
+            "border-color: palette(highlight); }"
+            "QFrame#workflowActionBar QPushButton[primaryAction=\"true\"]:pressed:enabled { "
+            "background: palette(midlight); }"
+            "QFrame#workflowActionBar QPushButton:disabled { "
+            f"background: {window_colour.name()}; color: {disabled_text}; }}"
+        )
+        actions = QHBoxLayout(action_bar)
+        actions.setContentsMargins(9, 5, 9, 5)
+        actions.setSpacing(6)
+        actions.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        page_layout.addWidget(action_bar)
+
+        columns = QHBoxLayout()
+        columns.setContentsMargins(9, 9, 9, 9)
+        columns.setSpacing(9)
+        page_layout.addLayout(columns, 1)
         settings = QWidget()
         settings.setFixedWidth(250)
         settings_layout = QVBoxLayout(settings)
@@ -1514,7 +1853,25 @@ class MainWindow(QMainWindow):
         columns.addWidget(settings)
         columns.addWidget(content_frame, 1)
         self._tint_content_frame(content_layout)
-        return settings_layout, content_layout
+        return settings_layout, actions, content_layout
+
+    def _make_settings_scroll(self):
+        """Create a transparent, scrollable column for a tab's settings groups."""
+        scroll = QScrollArea()
+        scroll.setObjectName("settingsScrollArea")
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        settings = QWidget()
+        settings_layout = QVBoxLayout(settings)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setSpacing(10)
+        settings_layout.setAlignment(Qt.AlignTop)
+        scroll.setWidget(settings)
+        settings.setAutoFillBackground(False)
+        return scroll, settings_layout
 
     def _button_row(self, *buttons):
         """Lay buttons out side by side in equal halves, keeping each half's width when its partner is hidden."""
@@ -1547,7 +1904,7 @@ class MainWindow(QMainWindow):
     def _create_load_tab(self):
         """Tab 1: select, preview, and load images with before/after classification."""
         page = QWidget()
-        layout, content = self._split_tab(page)
+        layout, actions, content = self._split_tab(page)
 
         # Left panel controls
         file_group, file_layout = self._make_settings_group("Load images")
@@ -1566,33 +1923,17 @@ class MainWindow(QMainWindow):
         self.remove_unloaded_button.setEnabled(False)
         self.remove_unloaded_button.clicked.connect(self._remove_unloaded_images)
         file_layout.addLayout(self._button_row(self.remove_unselected_button, self.remove_unloaded_button))
-        layout.addWidget(file_group)
-        layout.addSpacing(10)
+        settings_scroll, settings_column = self._make_settings_scroll()
+        settings_column.addWidget(file_group)
+        layout.addWidget(settings_scroll, 1)
         
         self.load_images_button = QPushButton("Load selected")
+        self.load_images_button.setProperty("primaryAction", True)
         self.load_images_button.setToolTip("Load and prepare all selected before/after images for analysis.")
         self.load_images_button.setEnabled(False)
         self.load_images_button.clicked.connect(self._load_selected_images)
 
-        self.cancel_load_button = QPushButton("Cancel loading")
-        self.cancel_load_button.setToolTip("Cancel loading between processing steps; selected images are retained.")
-        self.cancel_load_button.setStyleSheet(CANCEL_BUTTON_STYLE)
-        self.cancel_load_button.clicked.connect(self.cancel_loading)
-        self.cancel_load_button.hide()
-        layout.addLayout(self._button_row(self.load_images_button, self.cancel_load_button))
-
-        layout.addSpacing(10)
-
-        self.load_progress_bar = QProgressBar()
-        self.load_progress_bar.setRange(0, 100)
-        self.load_progress_bar.setValue(0)
-        layout.addWidget(self.load_progress_bar)
-
-        self.load_status_label = QLabel("Click 'Upload images' to select images, then mark them as before or after.")
-        self.load_status_label.setWordWrap(True)
-        layout.addWidget(self.load_status_label)
-
-        layout.addStretch(1)
+        actions.addWidget(self.load_images_button)
 
         # Right panel: scrollable area with wrapping image cards
         self.image_cards_area = CardGridArea()
@@ -1604,14 +1945,6 @@ class MainWindow(QMainWindow):
         content.setContentsMargins(0, 0, 0, 0)
         content.addWidget(self.image_cards_area)
 
-
-        # Selection and loaded counts sit at the bottom of the settings column
-        self.selected_count_label = QLabel("Selected - Before: 0 | After: 0")
-        self.selected_count_label.setWordWrap(True)
-        layout.addWidget(self.selected_count_label)
-        self.loaded_count_label = QLabel("Loaded - Before: 0 | After: 0")
-        self.loaded_count_label.setWordWrap(True)
-        layout.addWidget(self.loaded_count_label)
 
         return page
     
@@ -1633,11 +1966,10 @@ class MainWindow(QMainWindow):
             self._start_upload(paths)
 
     def _start_upload(self, paths):
-        """Read the files' previews on a worker thread, reporting progress on the load progress bar."""
+        """Read the files' previews on a worker thread, reporting progress on the unified progress bar."""
         self._lock_load_controls()
-        self.load_progress_bar.setValue(0)
-        self.load_status_label.setText(f"Adding images (1/{len(paths)}).")
         self._loading_thread = ImageUploadThread(paths, self)
+        self._begin_progress(self._loading_thread, self.cancel_loading, f"Adding images (1/{len(paths)}).")
         self._loading_thread.progress.connect(self._load_progress)
         self._loading_thread.finished.connect(self._upload_finished)
         self._loading_thread.start()
@@ -1651,18 +1983,22 @@ class MainWindow(QMainWindow):
             for path, qimage in thread.previews:
                 self._add_image_card(path, qimage)
             self.upload_button.setEnabled(True)
-            self.cancel_load_button.hide()
             self._update_load_tab_state()
             if thread.errors:
-                self.load_status_label.setText("Some images could not be added.")
+                if self._progress_thread is thread:
+                    self.unified_progress_label.setText("Some images could not be added.")
+                self._finish_progress(thread)
                 QMessageBox.critical(self, "Image preview failed", "Unable to load:\n" + "\n".join(thread.errors))
             elif thread.cancel_requested.is_set():
-                self.load_status_label.setText("Adding images cancelled.")
+                if self._progress_thread is thread:
+                    self.unified_progress_label.setText("Adding images cancelled.")
             else:
-                self.load_progress_bar.setValue(100)
                 count = len(thread.previews)
-                self.load_status_label.setText(f"Images added ({count}/{count}).")
+                if self._progress_thread is thread:
+                    self.unified_progress_bar.setValue(100)
+                    self.unified_progress_label.setText(f"Images added ({count}/{count}).")
         finally:
+            self._finish_progress(thread)
             self._refresh_disabled_tooltips()
             thread.deleteLater()
             if self._close_after_loading:
@@ -1782,8 +2118,8 @@ class MainWindow(QMainWindow):
         
         loaded_before = sum(1 for i in loaded_ids if self.loaded_images[i]["is_before"])
         loaded_after = sum(1 for i in loaded_ids if self.loaded_images[i]["is_after"])
-        self.selected_count_label.setText(f"Selected - Before: {before_count} | After: {after_count}")
-        self.loaded_count_label.setText(f"Loaded - Before: {loaded_before} | After: {loaded_after}")
+        self.loaded_count_label.setText(f"Before: {loaded_before} | After: {loaded_after}")
+        self._refresh_tab_statuses()
 
     def _get_intersection_masks_for_alignment(self):
         """Return the combined paper and ink masks across all loaded images."""
@@ -1921,14 +2257,42 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, index: int):
         """Fit the alignment image on the first visit to its tab."""
-        if not self._alignment_tab_visited and self.tab_widget.widget(index) is self.check_alignment_tab:
-            self._alignment_tab_visited = True
-            self._reset_alignment_zoom()
+        if self.tab_widget.widget(index) is self.check_alignment_tab and self.check_alignment_tab.isEnabled():
+            if not self._alignment_tab_visited:
+                self._alignment_tab_visited = True
+                self._reset_alignment_zoom()
+            if len(self._active_image_keys()) >= 2:
+                self._alignment_reviewed = True
+                self._refresh_tab_statuses()
+
+    def _make_preview_selector_scroll(self, row, reference_button):
+        """Create a transparent selector with room for its horizontal scrollbar."""
+        container = QWidget()
+        container.setObjectName("previewSelectorButtons")
+        container.setStyleSheet("#previewSelectorButtons { background: transparent; }")
+        container.setLayout(row)
+        scroll = PreviewSelectorScrollArea()
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.setWidget(container)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setFixedHeight(max(
+            34, reference_button.sizeHint().height() + scroll.horizontalScrollBar().sizeHint().height()
+        ))
+        return scroll
 
     def _create_check_alignment_tab(self):
         """Create the tab for visually inspecting alignment between images."""
         page = QWidget()
-        layout, content = self._split_tab(page)
+        layout, actions, content = self._split_tab(page)
+
+        self.auto_align_button = QPushButton("Auto-align")
+        self.auto_align_button.setProperty("primaryAction", True)
+        self.auto_align_button.setToolTip("Automatically align the loaded images.")
+        self.auto_align_button.setEnabled(False)
+        actions.addWidget(self.auto_align_button)
 
         self.alignment_checkbox = QCheckBox("Combined mask")
         self.alignment_checkbox.setToolTip(
@@ -1978,24 +2342,14 @@ class MainWindow(QMainWindow):
         self._add_options_heading(view_layout, "Mask")
         view_layout.addWidget(self.alignment_checkbox)
         view_layout.addWidget(self.overlay_button)
-        layout.addWidget(view_group)
+        settings_scroll, settings_column = self._make_settings_scroll()
+        settings_column.addWidget(view_group)
+        layout.addWidget(settings_scroll, 1)
 
         self.alignment_buttons = {}
         self.alignment_button_row = QHBoxLayout()
         self.alignment_button_row.setContentsMargins(0, 0, 0, 0)
         self.alignment_button_row.setAlignment(Qt.AlignLeft)
-        button_container = QWidget()
-        button_container.setObjectName("alignmentButtonContainer")
-        button_container.setStyleSheet("#alignmentButtonContainer { background: transparent; }")
-        button_container.setLayout(self.alignment_button_row)
-        button_scroll = QScrollArea()
-        button_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        button_scroll.setWidget(button_container)
-        button_scroll.setWidgetResizable(True)
-        button_scroll.setFrameShape(QFrame.NoFrame)
-        button_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        button_scroll.viewport().setAutoFillBackground(False)
-        button_scroll.setFixedHeight(34)
 
         self.alignment_preview = ClickableLabel("No image loaded")
         self.alignment_preview.setAlignment(Qt.AlignCenter)
@@ -2007,6 +2361,7 @@ class MainWindow(QMainWindow):
         self.reset_alignment_zoom_button = QPushButton("Reset zoom")
         self.reset_alignment_zoom_button.setToolTip("Fit the alignment image to the preview and reset its position.")
         self.reset_alignment_zoom_button.clicked.connect(self._reset_alignment_zoom)
+        button_scroll = self._make_preview_selector_scroll(self.alignment_button_row, self.reset_alignment_zoom_button)
 
         selector_row = QHBoxLayout()
         selector_row.setContentsMargins(0, 0, 0, 0)
@@ -2148,6 +2503,7 @@ class MainWindow(QMainWindow):
         if paper_mask is None or ink_mask is None:
             return
 
+        self._mask_revision += 1
         if image_data.masks.get("ink") is not None:
             self._display_mask_preview(
                 self.mask_preview_labels[key],
@@ -2187,11 +2543,10 @@ class MainWindow(QMainWindow):
         }
         for button in self._mask_batch["buttons"]:
             button.setEnabled(False)
-        self.cancel_mask_batch_button.setEnabled(True)
-        self.cancel_mask_batch_button.show()
-        if keys:
-            self.mask_progress_bar.setValue(50 // len(keys))
-            self.mask_progress_label.setText(f"{title} (1/{len(keys)}).")
+        self._begin_progress(thread, self._cancel_mask_batch, f"{title} (1/{len(keys)}).")
+        self.unified_progress_bar.setValue(50 // len(keys))
+        self.mask_progress_label.setText(f"{title} (1/{len(keys)}).")
+        self._refresh_tab_statuses()
         thread.start()
 
     def _cancel_mask_batch(self):
@@ -2199,7 +2554,9 @@ class MainWindow(QMainWindow):
         if self._mask_thread is None:
             return
         self._mask_thread.cancel_requested.set()
-        self.cancel_mask_batch_button.setEnabled(False)
+        if self._progress_thread is self._mask_thread:
+            self.cancel_progress_button.setEnabled(False)
+            self.unified_progress_label.setText("Cancelling...")
         self.mask_progress_label.setText("Cancelling...")
 
     def _mask_item_done(self, done, total, key, status, detail):
@@ -2212,6 +2569,7 @@ class MainWindow(QMainWindow):
         if image_data is None or key not in self.mask_preview_labels:
             status = "missing" if status == "ok" else status
         if status == "ok":
+            self._mask_revision += 1
             batch["imported"].append(label)
             if batch["action"] == "generate":
                 if image_data.masks.get("ink") is not None:
@@ -2235,8 +2593,11 @@ class MainWindow(QMainWindow):
             batch["errors"].append(f"{label}: {detail}")
         batch["done"] = done
         if done < total:
-            self.mask_progress_bar.setValue((2 * done + 1) * 50 // total)
-            self.mask_progress_label.setText(f"{batch['title']} ({done + 1}/{total}).")
+            if not self._mask_thread.cancel_requested.is_set():
+                if self._progress_thread is self._mask_thread:
+                    self.unified_progress_bar.setValue((2 * done + 1) * 50 // total)
+                    self.unified_progress_label.setText(f"{batch['title']} ({done + 1}/{total}).")
+                self.mask_progress_label.setText(f"{batch['title']} ({done + 1}/{total}).")
 
     def _mask_batch_finished(self):
         """Restore the controls and report the outcome once the worker thread has stopped."""
@@ -2247,16 +2608,21 @@ class MainWindow(QMainWindow):
             thread.deleteLater()
         if batch is None:
             return
-        self.cancel_mask_batch_button.hide()
+        self._finish_progress(thread)
         for button, enabled in batch["buttons"].items():
             button.setEnabled(enabled)
         total = batch["total"]
         cancelled = batch["done"] < total
         if cancelled:
+            if self._progress_thread is thread:
+                self.unified_progress_label.setText(f"{batch['title']} cancelled ({batch['done']}/{total}).")
             self.mask_progress_label.setText(f"{batch['title']} cancelled ({batch['done']}/{total}).")
         else:
-            self.mask_progress_bar.setValue(100)
+            if self._progress_thread is thread:
+                self.unified_progress_bar.setValue(100)
+                self.unified_progress_label.setText(f"{batch['title']} complete ({total}/{total}).")
             self.mask_progress_label.setText(f"{batch['title']} complete ({total}/{total}).")
+        self._refresh_disabled_tooltips()
         if batch["action"] == "import" and batch["errors"]:
             QMessageBox.warning(self, "Auto-import masks", "Import failed:\n" + "\n".join(batch["errors"]))
         if self._close_after_mask_batch:
@@ -2271,6 +2637,7 @@ class MainWindow(QMainWindow):
         """Clear the saved mask for a single image, leaving the original image visible."""
         image_data = self.images[key]
         image_data.clear_masks()
+        self._mask_revision += 1
 
         if key in self.mask_preview_labels:
             self.mask_preview_labels[key].clear()
@@ -2300,6 +2667,7 @@ class MainWindow(QMainWindow):
         """Load a mask from a path and refresh the affected previews."""
         image_data = self.images[key]
         image_data.import_mask(path)
+        self._mask_revision += 1
         self._display_mask_preview(
             self.mask_preview_labels[key],
             paper_mask=image_data.masks["paper"],
@@ -2357,16 +2725,8 @@ class MainWindow(QMainWindow):
         for key in self._active_image_keys():
             self._export_mask_for_key(key)
 
-    def _reset_analysis_progress(self, *_args):
-        """Clear finished progress once settings or masks change, since the report is out of date."""
-        if self._analysis_thread is not None or not hasattr(self, "analysis_progress_label"):
-            return
-        self.analysis_progress_bar.setValue(0)
-        self.analysis_progress_label.setText("Ready to analyse.")
-
     def _update_mask_file_controls(self):
         """Enable mask import and export controls when masking is enabled."""
-        self._reset_analysis_progress()
         if not hasattr(self, "mask_export_buttons"):
             return
         enabled = self.use_mask_checkbox.isChecked()
@@ -2579,7 +2939,7 @@ class MainWindow(QMainWindow):
     def _create_mask_tab(self):
         """Create the tab for preparing and previewing paper and ink masks."""
         page = QWidget()
-        layout, content = self._split_tab(page)
+        layout, actions, content = self._split_tab(page)
 
         settings_group, settings_layout = self._make_settings_group("Mask settings")
 
@@ -2650,7 +3010,9 @@ class MainWindow(QMainWindow):
         settings_layout.addWidget(self.mask_border_label)
         settings_layout.addLayout(self._slider_with_editor(self.mask_border_slider, 4))
 
-        layout.addWidget(settings_group)
+        settings_scroll, settings_column = self._make_settings_scroll()
+        settings_column.addWidget(settings_group)
+        layout.addWidget(settings_scroll, 1)
 
         self.mask_preview_labels = {}
         self.mask_original_labels = {}
@@ -2681,9 +3043,8 @@ class MainWindow(QMainWindow):
         self.change_all_ink_button.clicked.connect(lambda: self._change_all_reference_colours("ink"))
 
         self.generate_all_masks_button = QPushButton("Generate masks")
+        self.generate_all_masks_button.setProperty("primaryAction", True)
         self.generate_all_masks_button.setToolTip("Generate paper and ink masks for all loaded images.")
-        self.generate_all_masks_button.setMinimumWidth(180)
-        self.generate_all_masks_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.generate_all_masks_button.clicked.connect(self._generate_mask_for_all)
 
         self.export_all_masks_button = QPushButton("Export masks")
@@ -2693,25 +3054,15 @@ class MainWindow(QMainWindow):
         self.auto_import_masks_button.setToolTip("Import masks found at the configured export paths for all images.")
         self.auto_import_masks_button.clicked.connect(self._auto_import_masks)
 
-        self.cancel_mask_batch_button = QPushButton("Cancel")
-        self.cancel_mask_batch_button.setToolTip("Stop after the image currently being processed.")
-        self.cancel_mask_batch_button.setStyleSheet(CANCEL_BUTTON_STYLE)
-        self.cancel_mask_batch_button.clicked.connect(self._cancel_mask_batch)
-        self.cancel_mask_batch_button.hide()
-
-        self.mask_progress_bar = QProgressBar()
-        self.mask_progress_bar.setRange(0, 100)
-        self.mask_progress_bar.setValue(0)
         self.mask_progress_label = QLabel("")
         self.mask_progress_label.setWordWrap(True)
 
         settings_layout.insertLayout(
             reference_colour_row_index, self._button_row(self.change_all_paper_button, self.change_all_ink_button)
         )
-        layout.addLayout(self._button_row(self.export_all_masks_button, self.auto_import_masks_button))
-        layout.addLayout(self._button_row(self.generate_all_masks_button, self.cancel_mask_batch_button))
-        layout.addWidget(self.mask_progress_bar)
-        layout.addWidget(self.mask_progress_label)
+        actions.addWidget(self.export_all_masks_button)
+        actions.addWidget(self.auto_import_masks_button)
+        actions.addWidget(self.generate_all_masks_button)
 
         self._update_reference_colour_buttons()
         self._update_mask_generation_button_text()
@@ -2904,6 +3255,8 @@ class MainWindow(QMainWindow):
         heatmap_enabled = options.per_pixel_comparison and per_pixel_enabled
         for checkbox in getattr(self, "heatmap_metric_checkboxes", {}).values():
             checkbox.setEnabled(heatmap_enabled)
+        for checkbox in getattr(self, "heatmap_group_checkboxes", {}).values():
+            checkbox.setEnabled(heatmap_enabled)
 
         if hasattr(self, "heatmap_grid_slider_x"):
             if not heatmap_enabled:
@@ -2921,7 +3274,7 @@ class MainWindow(QMainWindow):
     def _create_analysis_options_tab(self):
         """Tab 4: configure and run the analysis, with the report beside the settings."""
         page = QWidget()
-        layout, content = self._split_tab(page)
+        layout, actions, content = self._split_tab(page)
 
         # The status text is still updated by the workflow but is not shown above the report.
         self.status_label = QLabel("Load the selected images for analysis.")
@@ -2939,10 +3292,8 @@ class MainWindow(QMainWindow):
         self.report.setPlaceholderText("Analysis summary will appear here.")
         content.addWidget(self.report)
 
-        self.analysis_settings_group = QWidget()
-        options_layout = QVBoxLayout(self.analysis_settings_group)
-        options_layout.setContentsMargins(0, 0, 0, 0)
-        options_layout.setSpacing(10)
+        settings_scroll, options_layout = self._make_settings_scroll()
+        self.analysis_settings_group = settings_scroll.widget()
 
         debug_group, debug_layout = self._make_settings_group("Debug data")
         options_layout.addWidget(debug_group)
@@ -3132,17 +3483,27 @@ class MainWindow(QMainWindow):
         heatmap_layout.addWidget(self.per_pixel_comparison_checkbox)
 
         self.heatmap_metric_checkboxes = {}
-        for metric in HEATMAP_METRICS:
-            if metric == HEATMAP_METRICS[0]:
-                self._add_options_heading(heatmap_layout, "Colour space change")
-            elif metric == HEATMAP_METRICS[6]:
-                self._add_options_heading(heatmap_layout, "Channel change")
-            checkbox = QCheckBox(metric)
-            checkbox.setToolTip(f"Calculate the {metric} per-pixel heatmap.")
-            checkbox.setChecked(metric in self.analysis_options.heatmap_metrics)
-            checkbox.toggled.connect(self._update_heatmap_metrics)
-            heatmap_layout.addWidget(checkbox)
-            self.heatmap_metric_checkboxes[metric] = checkbox
+        self.heatmap_group_checkboxes = {}
+        self.heatmap_metric_groups = {
+            "Colour space change": tuple(metric for metric in HEATMAP_METRICS if metric not in CHANNEL_METRICS),
+            "Channel change": tuple(metric for metric in HEATMAP_METRICS if metric in CHANNEL_METRICS),
+        }
+        for group, metrics in self.heatmap_metric_groups.items():
+            self._add_options_heading(heatmap_layout, group)
+            all_checkbox = QCheckBox("All")
+            all_checkbox.setTristate(True)
+            all_checkbox.setToolTip(f"Select or clear all {group.lower()} heatmaps.")
+            all_checkbox.clicked.connect(lambda _checked, name=group: self._toggle_heatmap_group(name))
+            heatmap_layout.addWidget(all_checkbox)
+            self.heatmap_group_checkboxes[group] = all_checkbox
+            for metric in metrics:
+                checkbox = QCheckBox(metric)
+                checkbox.setToolTip(f"Calculate the {metric} per-pixel heatmap.")
+                checkbox.setChecked(metric in self.analysis_options.heatmap_metrics)
+                checkbox.toggled.connect(self._update_heatmap_metrics)
+                heatmap_layout.addWidget(checkbox)
+                self.heatmap_metric_checkboxes[metric] = checkbox
+        self._update_heatmap_metrics()
 
         self._add_options_heading(heatmap_layout, "Grid divisions (future)")
         self.heatmap_grid_slider_x = QSlider(Qt.Horizontal)
@@ -3181,41 +3542,12 @@ class MainWindow(QMainWindow):
         heatmap_layout.addLayout(self._slider_with_editor(
             self.heatmap_grid_slider_y, analysis_options().heatmap_grid_size_y))
 
-        settings_scroll = QScrollArea()
-        settings_scroll.setStyleSheet("QScrollArea { background: transparent; }")
-        settings_scroll.viewport().setAutoFillBackground(False)
-        settings_scroll.setWidgetResizable(True)
-        settings_scroll.setFrameShape(QFrame.NoFrame)
-        settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        settings_scroll.setWidget(self.analysis_settings_group)
-        self.analysis_settings_group.setAutoFillBackground(False)
         layout.addWidget(settings_scroll, 1)
         self.analyze_button = QPushButton("Analyse")
+        self.analyze_button.setProperty("primaryAction", True)
         self.analyze_button.setToolTip("Run the selected analysis on the loaded images.")
         self.analyze_button.clicked.connect(self.analyze_images)
-        self.cancel_analysis_button = QPushButton("Cancel analysis")
-        self.cancel_analysis_button.setToolTip(
-            "Cancel analysis between calculation steps and keep the previous report."
-        )
-        self.cancel_analysis_button.setStyleSheet(CANCEL_BUTTON_STYLE)
-        self.cancel_analysis_button.clicked.connect(self.cancel_analysis)
-        self.cancel_analysis_button.hide()
-        layout.addLayout(self._button_row(self.analyze_button, self.cancel_analysis_button))
-        self.analysis_progress_bar = QProgressBar()
-        self.analysis_progress_bar.setRange(0, 100)
-        self.analysis_progress_bar.setValue(0)
-        layout.addWidget(self.analysis_progress_bar)
-        self.analysis_progress_label = QLabel("Ready to analyse.")
-        self.analysis_progress_label.setWordWrap(True)
-        layout.addWidget(self.analysis_progress_label)
-        for checkbox in self.analysis_settings_group.findChildren(QCheckBox):
-            checkbox.toggled.connect(self._reset_analysis_progress)
-        for line_edit in self.analysis_settings_group.findChildren(QLineEdit):
-            line_edit.editingFinished.connect(self._reset_analysis_progress)
-        for slider in self.analysis_settings_group.findChildren(QSlider):
-            slider.valueChanged.connect(self._reset_analysis_progress)
-        for slider in (self.mask_threshold_slider, self.reference_weight_slider, self.mask_border_slider):
-            slider.valueChanged.connect(self._reset_analysis_progress)
+        actions.addWidget(self.analyze_button)
         self._refresh_analysis_options_state()
         return page
 
@@ -3223,57 +3555,45 @@ class MainWindow(QMainWindow):
         self.analysis_options.heatmap_metrics = tuple(
             metric for metric, checkbox in self.heatmap_metric_checkboxes.items() if checkbox.isChecked()
         )
+        for group, metrics in self.heatmap_metric_groups.items():
+            selected = sum(self.heatmap_metric_checkboxes[metric].isChecked() for metric in metrics)
+            if selected == len(metrics):
+                state = Qt.Checked
+            elif selected:
+                state = Qt.PartiallyChecked
+            else:
+                state = Qt.Unchecked
+            checkbox = self.heatmap_group_checkboxes[group]
+            blocked = checkbox.blockSignals(True)
+            checkbox.setCheckState(state)
+            checkbox.blockSignals(blocked)
+
+    def _toggle_heatmap_group(self, group):
+        metrics = self.heatmap_metric_groups[group]
+        checked = not all(self.heatmap_metric_checkboxes[metric].isChecked() for metric in metrics)
+        for metric in metrics:
+            self.heatmap_metric_checkboxes[metric].setChecked(checked)
 
     def _create_image_results_tab(self):
         """Create the per-pixel heatmap viewer."""
         page = QWidget()
-        layout, content = self._split_tab(page)
+        layout, _actions, content = self._split_tab(page)
         settings, settings_layout = self._make_settings_group("Heatmap settings")
 
-        self._add_options_heading(settings_layout, "Colours")
-        colour_group = QButtonGroup(page)
-        self.heatmap_greyscale_radio = QRadioButton("Greyscale")
-        self.heatmap_colour_radio = QRadioButton("Coloured scale")
-        self.heatmap_greyscale_radio.setToolTip("Use black at the start and white at the end of the scale.")
-        self.heatmap_colour_radio.setToolTip("Use the selected start and end colours.")
-        colour_group.addButton(self.heatmap_greyscale_radio)
-        colour_group.addButton(self.heatmap_colour_radio)
-        self.heatmap_colour_radio.setChecked(True)
-        settings_layout.addWidget(self.heatmap_greyscale_radio)
-        settings_layout.addWidget(self.heatmap_colour_radio)
-        self.heatmap_colour_buttons = []
-        for index, name in enumerate(("Start", "End")):
-            button = QPushButton()
-            button.setToolTip(f"Choose the {name.lower()} colour of the coloured scale.")
-            button.clicked.connect(lambda checked=False, i=index: self._choose_heatmap_colour(i))
-            self.heatmap_colour_buttons.append(button)
-            settings_layout.addWidget(button)
-        self._update_heatmap_colour_buttons()
-        self.heatmap_colour_radio.toggled.connect(self._display_heatmap)
-
-        self._add_options_heading(settings_layout, "Scale")
-        self.heatmap_start = QDoubleSpinBox()
-        self.heatmap_end = QDoubleSpinBox()
-        for name, spin in (("Start", self.heatmap_start), ("End", self.heatmap_end)):
-            spin.setDecimals(3)
-            spin.setRange(-1000000, 1000000)
-            spin.setSingleStep(0.1)
-            spin.setToolTip(f"Set the value mapped to the {name.lower()} colour.")
-            row = QHBoxLayout()
-            row.addWidget(QLabel(name))
-            row.addWidget(spin)
-            settings_layout.addLayout(row)
-            spin.valueChanged.connect(self._heatmap_scale_changed)
-        self.heatmap_start.setValue(0)
-        self.heatmap_end.setValue(1)
-        self.heatmap_scale_error = QLabel("Scale start must be less than end.")
-        self.heatmap_scale_error.setWordWrap(True)
-        self.heatmap_scale_error.hide()
-        settings_layout.addWidget(self.heatmap_scale_error)
-        self.heatmap_absolute_checkbox = QCheckBox("Absolute change")
-        self.heatmap_absolute_checkbox.setToolTip("Show the magnitude instead of the signed channel change.")
-        self.heatmap_absolute_checkbox.toggled.connect(self._reset_heatmap_scale)
-        settings_layout.addWidget(self.heatmap_absolute_checkbox)
+        self._heatmap_display_locked = False
+        self._heatmap_display_dirty = False
+        self._heatmap_fit_pending = False
+        lock_row = QHBoxLayout()
+        self.heatmap_lock_symbol = ClickableSymbol()
+        self.heatmap_lock_symbol.setText("🔓")
+        self.heatmap_lock_symbol.setToolTip("Click to lock the heatmap display.")
+        self.heatmap_lock_symbol.setAccessibleName("Lock heatmap display")
+        self.heatmap_lock_symbol.clicked.connect(self._toggle_heatmap_display_lock)
+        self.heatmap_lock_label = QLabel("Display unlocked")
+        lock_row.addWidget(self.heatmap_lock_symbol)
+        lock_row.addWidget(self.heatmap_lock_label)
+        lock_row.addStretch()
+        settings_layout.addLayout(lock_row)
 
         self._add_options_heading(settings_layout, "Region")
         self.heatmap_region_group = QButtonGroup(page)
@@ -3286,28 +3606,109 @@ class MainWindow(QMainWindow):
             settings_layout.addWidget(radio)
             self.heatmap_region_buttons[name.lower()] = radio
         self.heatmap_region_buttons["both"].setChecked(True)
-        layout.addWidget(settings)
+        settings_scroll, settings_column = self._make_settings_scroll()
+        settings_column.addWidget(settings)
+        layout.addWidget(settings_scroll, 1)
+
+        self._add_options_heading(settings_layout, "Heatmap display")
+        settings_layout.addWidget(QLabel("Colour map"))
+        self.heatmap_palette = QComboBox()
+        for name, colours in HEATMAP_PALETTES.items():
+            pixmap = QPixmap(100, 16)
+            gradient = QLinearGradient(0, 0, pixmap.width(), 0)
+            for index, colour in enumerate(colours):
+                gradient.setColorAt(index / (len(colours) - 1), QColor(colour))
+            painter = QPainter(pixmap)
+            painter.fillRect(pixmap.rect(), gradient)
+            painter.end()
+            self.heatmap_palette.addItem(QIcon(pixmap), name)
+        self.heatmap_palette.setIconSize(QSize(100, 16))
+        self.heatmap_palette.setToolTip("Choose a standard colour gradient for the heatmap.")
+        self.heatmap_palette.currentIndexChanged.connect(self._display_heatmap)
+        settings_layout.addWidget(self.heatmap_palette)
+
+        self._heatmap_bounds = (0.0, 1.0)
+        self._heatmap_scale_values = {"low": 0.0, "high": 1.0}
+        self._heatmap_scale_defaults = dict(self._heatmap_scale_values)
+        self._heatmap_image_range = None
+        self._heatmap_saved_scales = {}
+        self._heatmap_image_ranges = {}
+        self._heatmap_pending_endpoints = {}
+        self._heatmap_closest_indices = {}
+        self._heatmap_scale_controls = {}
+        self._heatmap_image_buttons = []
+        for key, title in (("low", "Low value"), ("high", "High value")):
+            settings_layout.addWidget(QLabel(title))
+            presets = QHBoxLayout()
+            bound_button = QPushButton("Min possible" if key == "low" else "Max possible")
+            bound_button.setToolTip(f"Set the {title.lower()} to the slider's limit.")
+            bound_button.clicked.connect(lambda checked=False, k=key: self._set_heatmap_bound_value(k))
+            image_button = QPushButton("Image minimum" if key == "low" else "Image maximum")
+            image_button.setToolTip(f"Set the {title.lower()} from the currently selected region.")
+            image_button.clicked.connect(lambda checked=False, k=key: self._set_heatmap_image_value(k))
+            self._heatmap_image_buttons.append(image_button)
+            presets.addWidget(bound_button)
+            presets.addWidget(image_button)
+            settings_layout.addLayout(presets)
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(0, 100000)
+            slider.setFixedHeight(18)
+            slider.setTracking(False)
+            slider.setToolTip(f"Set the {title.lower()} of the heatmap colour scale.")
+            editor = QLineEdit()
+            editor.setMaximumWidth(70)
+            editor.setToolTip("Or type the value directly.")
+            reset = self._make_reset_button("default value")
+            reset.setToolTip(f"Reset the {title.lower()} to its default.")
+            row = QHBoxLayout()
+            row.addWidget(slider)
+            row.addWidget(editor)
+            row.addWidget(reset)
+            settings_layout.addLayout(row)
+            self._heatmap_scale_controls[key] = (slider, editor, reset)
+            slider.valueChanged.connect(lambda value, k=key: self._heatmap_slider_changed(k, value))
+            slider.sliderMoved.connect(lambda value, k=key: self._heatmap_slider_moved(k, value))
+            slider.sliderReleased.connect(lambda k=key: self._heatmap_slider_released(k))
+            editor.editingFinished.connect(lambda k=key: self._heatmap_editor_changed(k))
+            reset.clicked.connect(lambda checked=False, k=key: self._set_heatmap_scale_value(
+                k, self._heatmap_scale_defaults[k]))
+        self.heatmap_scale_error = QLabel("Low value must not exceed high value.")
+        self.heatmap_scale_error.setWordWrap(True)
+        self.heatmap_scale_error.hide()
+        settings_layout.addWidget(self.heatmap_scale_error)
+        self.heatmap_absolute_checkbox = QCheckBox("Absolute change")
+        self.heatmap_absolute_checkbox.setToolTip("Show the magnitude instead of the signed channel change.")
+        self.heatmap_absolute_checkbox.toggled.connect(self._reset_heatmap_scale)
+        settings_layout.addWidget(self.heatmap_absolute_checkbox)
+
+        self._add_options_heading(settings_layout, "Mask display")
+        self.heatmap_mask_mode = QComboBox()
+        self.heatmap_mask_mode.addItems(("Scale minimum", "Manual colour", "Closest point"))
+        self.heatmap_mask_mode.setToolTip("Choose how excluded pixels are displayed.")
+        self.heatmap_mask_mode.currentIndexChanged.connect(self._heatmap_mask_mode_changed)
+        settings_layout.addWidget(self.heatmap_mask_mode)
+        self.heatmap_mask_colour = QColor("black")
+        self.heatmap_mask_colour_button = QPushButton()
+        self.heatmap_mask_colour_button.setToolTip("Choose the colour for excluded pixels.")
+        self.heatmap_mask_colour_button.clicked.connect(self._choose_heatmap_mask_colour)
+        settings_layout.addWidget(self.heatmap_mask_colour_button)
+        self._update_heatmap_mask_colour_button()
+        self.heatmap_mask_colour_button.setEnabled(False)
 
         self.heatmap_buttons = {}
         self.heatmap_button_row = QHBoxLayout()
         self.heatmap_button_row.setContentsMargins(0, 0, 0, 0)
         self.heatmap_button_row.setAlignment(Qt.AlignLeft)
-        button_container = QWidget()
-        button_container.setLayout(self.heatmap_button_row)
-        button_scroll = QScrollArea()
-        button_scroll.setWidget(button_container)
-        button_scroll.setWidgetResizable(True)
-        button_scroll.setFrameShape(QFrame.NoFrame)
-        button_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        button_scroll.setFixedHeight(34)
         reset_zoom = QPushButton("Reset zoom")
         reset_zoom.setToolTip("Fit the heatmap to the preview and reset its position.")
         reset_zoom.clicked.connect(self._reset_heatmap_zoom)
+        button_scroll = self._make_preview_selector_scroll(self.heatmap_button_row, reset_zoom)
         selector = QHBoxLayout()
+        selector.setContentsMargins(0, 0, 0, 0)
         selector.addWidget(button_scroll, 1)
         selector.addWidget(reset_zoom)
         content.addLayout(selector)
-        self.heatmap_preview = ZoomableLabel("No per-pixel heatmaps available.")
+        self.heatmap_preview = HeatmapPreview()
         self.heatmap_preview.setAlignment(Qt.AlignCenter)
         self.heatmap_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.heatmap_preview.setMinimumSize(200, 120)
@@ -3315,22 +3716,16 @@ class MainWindow(QMainWindow):
         content.addWidget(self.heatmap_preview)
         return page
 
-    def _update_heatmap_colour_buttons(self):
-        for index, button in enumerate(self.heatmap_colour_buttons):
-            name = ("Start", "End")[index]
-            self._apply_button_colour(button, self.heatmap_colours[index])
-            button.setText(f"{name} colour: {self.heatmap_colours[index].name()}")
-
-    def _choose_heatmap_colour(self, index):
-        colour = QColorDialog.getColor(self.heatmap_colours[index], self, "Select heatmap colour")
-        if colour.isValid():
-            self.heatmap_colours[index] = colour
-            self._update_heatmap_colour_buttons()
-            self._display_heatmap()
-
-    def _set_heatmap_results(self, heatmaps, masks):
+    def _set_heatmap_results(self, heatmaps, masks, options=None, statistics=None):
+        self.current_heatmap = None
         self.heatmaps = heatmaps
         self.heatmap_masks = masks
+        self.heatmap_statistics = statistics if statistics is not None else {}
+        self._heatmap_options = copy(options if options is not None else self.analysis_options)
+        self._heatmap_saved_scales.clear()
+        self._heatmap_image_ranges.clear()
+        self._heatmap_pending_endpoints.clear()
+        self._heatmap_closest_indices.clear()
         for button in self.heatmap_buttons.values():
             self.heatmap_button_row.removeWidget(button)
             button.deleteLater()
@@ -3347,12 +3742,18 @@ class MainWindow(QMainWindow):
         self.heatmap_region_buttons["both"].setChecked(True)
         self.current_heatmap = next(iter(heatmaps), None)
         if self.current_heatmap is None:
-            self.heatmap_preview.clear()
-            self.heatmap_preview.setText("No per-pixel heatmaps available.")
+            if self._heatmap_display_locked:
+                self._heatmap_display_dirty = True
+            else:
+                self.heatmap_preview.clear()
+                self.heatmap_preview.setText("No per-pixel heatmaps available.")
             self.heatmap_absolute_checkbox.setEnabled(False)
         else:
             self._select_heatmap(self.current_heatmap)
-            self._reset_heatmap_zoom()
+            if self._heatmap_display_locked:
+                self._heatmap_fit_pending = True
+            else:
+                self._reset_heatmap_zoom()
 
     def _select_heatmap(self, metric):
         self.current_heatmap = metric
@@ -3376,45 +3777,276 @@ class MainWindow(QMainWindow):
                 mask = paper | ink
         return values, mask
 
+    def _heatmap_region(self):
+        return next(name for name, button in self.heatmap_region_buttons.items() if button.isChecked())
+
+    def _heatmap_data_range(self, scale_key, region):
+        range_key = (scale_key, region)
+        if range_key in self._heatmap_image_ranges:
+            return self._heatmap_image_ranges[range_key]
+        metric, absolute = scale_key
+        values = self.heatmaps[metric]
+        if absolute:
+            values = np.abs(values)
+        mask = None
+        if self.heatmap_masks is not None:
+            paper, ink = self.heatmap_masks
+            mask = paper | ink if region == "both" else (paper if region == "paper" else ink)
+        included = values if mask is None else values[mask]
+        if included.size:
+            result = (float(np.min(included)), float(np.max(included)))
+        else:
+            result = None
+        self._heatmap_image_ranges[range_key] = result
+        return result
+
+    def _heatmap_bounds_for(self, scale_key, data_range):
+        metric, absolute = scale_key
+        minimum, maximum = heatmap_value_bounds(metric, self._heatmap_options, absolute)
+        data_low, data_high = data_range if data_range is not None else (0.0, 0.0)
+        return (
+            math.floor(min(minimum, data_low) * 100) / 100,
+            math.ceil(max(maximum, data_high) * 100) / 100,
+        )
+
     def _reset_heatmap_scale(self):
         if self.current_heatmap not in self.heatmaps:
             return
-        values, mask = self._heatmap_values_and_mask()
-        included = values if mask is None else values[mask]
-        if included.size:
-            low, high = float(np.min(included)), float(np.max(included))
-            low, high = min(0.0, low), max(0.0, high)
+        scale_key = self._heatmap_scale_key()
+        region = self._heatmap_region()
+        range_key = (scale_key, region)
+        if self._heatmap_display_locked:
+            data_range = self._heatmap_image_ranges.get(range_key)
         else:
-            low, high = 0.0, 1.0
-        if high - low < 0.001:
-            high = low + 1.0
-        self.heatmap_start.blockSignals(True)
-        self.heatmap_end.blockSignals(True)
-        self.heatmap_start.setValue(low)
-        self.heatmap_end.setValue(high)
-        self.heatmap_start.blockSignals(False)
-        self.heatmap_end.blockSignals(False)
+            data_range = self._heatmap_data_range(scale_key, region)
+        self._heatmap_image_range = (
+            tuple(round(value, 2) for value in data_range) if data_range is not None else None
+        )
+        for button in self._heatmap_image_buttons:
+            button.setEnabled(data_range is not None or range_key not in self._heatmap_image_ranges)
+        absolute = scale_key[1]
+        self._heatmap_bounds = self._heatmap_bounds_for(scale_key, data_range)
+        if self.current_heatmap in CHANNEL_METRICS:
+            if self.current_heatmap in ("R", "G", "B"):
+                high = abs(self._heatmap_options.srgb_scale) * 0.1
+            elif self.current_heatmap == "L*":
+                high = abs(self._heatmap_options.ceilab_l_scale) * 0.1
+            else:
+                high = abs(self._heatmap_options.ceilab_ab_scale) * 0.1
+            low = 0.0 if absolute else -high
+        else:
+            low = 0.0
+            high = 20.0 if self.current_heatmap.startswith("sRGB") else 10.0
+        self._heatmap_scale_defaults = {"low": round(low, 2), "high": round(high, 2)}
+        saved = self._heatmap_saved_scales.get(scale_key, self._heatmap_scale_defaults)
+        self._heatmap_bounds = (
+            min(self._heatmap_bounds[0], saved["low"], saved["high"]),
+            max(self._heatmap_bounds[1], saved["low"], saved["high"]),
+        )
+        self._set_heatmap_scale_value("low", saved["low"], display=False)
+        self._set_heatmap_scale_value("high", saved["high"], display=False)
+        self._show_pending_heatmap_endpoints()
         self._display_heatmap()
 
-    def _heatmap_scale_changed(self):
+    def _heatmap_scale_key(self):
+        absolute = self.current_heatmap in CHANNEL_METRICS and self.heatmap_absolute_checkbox.isChecked()
+        return self.current_heatmap, absolute
+
+    def _set_heatmap_scale_value(self, key, value, display=True):
+        minimum, maximum = self._heatmap_bounds
+        value = round(max(minimum, min(maximum, value)), 2)
+        self._heatmap_scale_values[key] = value
+        slider, editor, reset = self._heatmap_scale_controls[key]
+        position = round((value - minimum) / (maximum - minimum) * slider.maximum()) if maximum > minimum else 0
+        blocked = slider.blockSignals(True)
+        slider.setValue(position)
+        slider.blockSignals(blocked)
+        editor.setText(f"{value:.2f}")
+        reset.setEnabled(value != self._heatmap_scale_defaults[key])
+        if display:
+            if self.current_heatmap in self.heatmaps:
+                scale_key = self._heatmap_scale_key()
+                self._heatmap_saved_scales[scale_key] = dict(self._heatmap_scale_values)
+                pending = self._heatmap_pending_endpoints.get(scale_key)
+                if pending is not None:
+                    pending.pop(key, None)
+                    if not pending:
+                        del self._heatmap_pending_endpoints[scale_key]
+            self._display_heatmap()
+
+    def _heatmap_slider_changed(self, key, position):
+        minimum, maximum = self._heatmap_bounds
+        slider = self._heatmap_scale_controls[key][0]
+        self._set_heatmap_scale_value(key, minimum + (maximum - minimum) * position / slider.maximum())
+
+    def _heatmap_slider_moved(self, key, position):
+        minimum, maximum = self._heatmap_bounds
+        slider, editor, _ = self._heatmap_scale_controls[key]
+        editor.setText(f"{minimum + (maximum - minimum) * position / slider.maximum():.2f}")
+
+    def _heatmap_slider_released(self, key):
+        slider, editor, _ = self._heatmap_scale_controls[key]
+        if slider.sliderPosition() == slider.value():
+            editor.setText(f"{self._heatmap_scale_values[key]:.2f}")
+            self._show_pending_heatmap_endpoints()
+
+    def _set_heatmap_image_value(self, key):
+        if self._heatmap_image_range is not None:
+            self._set_heatmap_scale_value(key, self._heatmap_image_range[0 if key == "low" else 1])
+        elif self._heatmap_display_locked and (
+            self._heatmap_scale_key(), self._heatmap_region()
+        ) not in self._heatmap_image_ranges:
+            self._queue_heatmap_endpoint(key, "image")
+
+    def _set_heatmap_bound_value(self, key):
+        self._set_heatmap_scale_value(key, self._heatmap_bounds[0 if key == "low" else 1])
+        if self._heatmap_display_locked:
+            self._queue_heatmap_endpoint(key, "bound")
+
+    def _queue_heatmap_endpoint(self, key, kind):
+        if self.current_heatmap not in self.heatmaps:
+            return
+        scale_key = self._heatmap_scale_key()
+        self._heatmap_saved_scales.setdefault(scale_key, dict(self._heatmap_scale_values))
+        self._heatmap_pending_endpoints.setdefault(scale_key, {})[key] = (kind, self._heatmap_region())
+        self._show_pending_heatmap_endpoints()
+        self._heatmap_display_dirty = True
+
+    def _show_pending_heatmap_endpoints(self):
+        pending = self._heatmap_pending_endpoints.get(self._heatmap_scale_key(), {})
+        for key in pending:
+            _, editor, reset = self._heatmap_scale_controls[key]
+            editor.setText("Pending")
+            reset.setEnabled(True)
+
+    def _heatmap_editor_changed(self, key):
+        editor = self._heatmap_scale_controls[key][1]
+        if editor.text() == "Pending" and key in self._heatmap_pending_endpoints.get(self._heatmap_scale_key(), {}):
+            return
+        try:
+            value = float(editor.text())
+        except ValueError:
+            value = float("nan")
+        if not np.isfinite(value):
+            QMessageBox.warning(self, "Invalid heatmap value", "Enter a finite number.")
+            if key in self._heatmap_pending_endpoints.get(self._heatmap_scale_key(), {}):
+                self._show_pending_heatmap_endpoints()
+            else:
+                self._set_heatmap_scale_value(key, self._heatmap_scale_values[key])
+            return
+        self._set_heatmap_scale_value(key, value)
+
+    def _update_heatmap_mask_colour_button(self):
+        self._apply_button_colour(self.heatmap_mask_colour_button, self.heatmap_mask_colour)
+        self.heatmap_mask_colour_button.setText(f"Mask colour: {self.heatmap_mask_colour.name()}")
+
+    def _choose_heatmap_mask_colour(self):
+        colour = QColorDialog.getColor(self.heatmap_mask_colour, self, "Select mask display colour")
+        if colour.isValid():
+            self.heatmap_mask_colour = colour
+            self._update_heatmap_mask_colour_button()
+            self._display_heatmap()
+
+    def _heatmap_mask_mode_changed(self):
+        self.heatmap_mask_colour_button.setEnabled(self.heatmap_mask_mode.currentText() == "Manual colour")
         self._display_heatmap()
+
+    def _toggle_heatmap_display_lock(self):
+        self._heatmap_display_locked = not self._heatmap_display_locked
+        locked = self._heatmap_display_locked
+        self.heatmap_lock_symbol.setText("🔒" if locked else "🔓")
+        action = "unlock" if locked else "lock"
+        self.heatmap_lock_symbol.setToolTip(f"Click to {action} the heatmap display.")
+        self.heatmap_lock_symbol.setAccessibleName(f"{action.capitalize()} heatmap display")
+        self.heatmap_lock_label.setText("Display locked" if locked else "Display unlocked")
+        if locked or not self._heatmap_display_dirty:
+            return
+        unavailable = []
+        for scale_key, endpoints in self._heatmap_pending_endpoints.items():
+            saved = self._heatmap_saved_scales[scale_key]
+            for key, (kind, region) in endpoints.items():
+                data_range = self._heatmap_data_range(scale_key, region)
+                bounds = self._heatmap_bounds_for(scale_key, data_range)
+                index = 0 if key == "low" else 1
+                if kind == "image":
+                    if data_range is None:
+                        unavailable.append(f"{scale_key[0]} ({region})")
+                        continue
+                    saved[key] = round(data_range[index], 2)
+                else:
+                    saved[key] = bounds[index]
+        self._heatmap_pending_endpoints.clear()
+        self._heatmap_display_dirty = False
+        if self.current_heatmap in self.heatmaps:
+            self._reset_heatmap_scale()
+            if self._heatmap_fit_pending:
+                self._reset_heatmap_zoom()
+        else:
+            self.heatmap_preview.clear()
+            self.heatmap_preview.setText("No per-pixel heatmaps available.")
+        self._heatmap_fit_pending = False
+        if unavailable:
+            QMessageBox.warning(
+                self, "Image range unavailable",
+                "The selected regions contain no pixels for: " + ", ".join(sorted(set(unavailable))),
+            )
 
     def _display_heatmap(self):
+        if self._heatmap_display_locked:
+            self._heatmap_display_dirty = True
+            return
         if not hasattr(self, "heatmap_preview") or self.current_heatmap not in self.heatmaps:
             return
-        start, end = self.heatmap_start.value(), self.heatmap_end.value()
-        valid = start < end
+        start, end = self._heatmap_scale_values["low"], self._heatmap_scale_values["high"]
+        valid = start <= end
         self.heatmap_scale_error.setVisible(not valid)
-        for button in self.heatmap_colour_buttons:
-            button.setEnabled(self.heatmap_colour_radio.isChecked())
         if not valid:
             self.heatmap_preview.clear()
             self.heatmap_preview.setText("Invalid heatmap scale.")
             return
-        colours = self.heatmap_colours if self.heatmap_colour_radio.isChecked() else (QColor("black"), QColor("white"))
-        rgb = [np.array(colour.getRgb()[:3], dtype=np.float32) / 255.0 for colour in colours]
+        colours = HEATMAP_PALETTES[self.heatmap_palette.currentText()]
+        rgb = [np.array(QColor(colour).getRgb()[:3], dtype=np.float32) / 255.0 for colour in colours]
         values, mask = self._heatmap_values_and_mask()
-        self._preview_from_array(self.heatmap_preview, render_heatmap(values, start, end, *rgb, mask))
+        if start == end:
+            values = np.full_like(values, 0.5)
+            start, end = 0.0, 1.0
+        image = render_heatmap(values, start, end, rgb[0], rgb[-1], palette=rgb)
+        if mask is not None and not np.all(mask):
+            mode = self.heatmap_mask_mode.currentText()
+            if mode == "Closest point":
+                if not np.any(mask):
+                    self.heatmap_preview.clear()
+                    self.heatmap_preview.setText("Closest point unavailable: the selected region is empty.")
+                    return
+                region = self._heatmap_region()
+                if region not in self._heatmap_closest_indices:
+                    self._heatmap_closest_indices[region] = distance_transform_edt(
+                        ~mask, return_distances=False, return_indices=True)
+                nearest = self._heatmap_closest_indices[region]
+                image[~mask] = image[nearest[0][~mask], nearest[1][~mask]]
+            elif mode == "Manual colour":
+                image[~mask] = np.asarray(self.heatmap_mask_colour.getRgb()[:3], dtype=np.float32) / 255.0
+            else:
+                image[~mask] = rgb[0]
+        self._preview_from_array(self.heatmap_preview, image)
+        region_stats = self.heatmap_statistics.get(self._heatmap_region(), {})
+        if region_stats is None:
+            text = "No included pixels"
+        else:
+            stats = region_stats.get(self.current_heatmap)
+            if stats is None:
+                text = "Statistics unavailable"
+            else:
+                lines = [f"{self.current_heatmap} · {self._heatmap_region().title()}"]
+                if self.current_heatmap in CHANNEL_METRICS:
+                    for section in ("Before", "After", "Change"):
+                        average, sd = stats[section]
+                        lines.append(f"{section}:  Avg {average}  SD {sd}")
+                else:
+                    lines.extend(("Before: —", "After: —", f"Change: {stats['Change'][0]}  SD —"))
+                text = "\n".join(lines)
+        self.heatmap_preview.statistics_label.setText(text)
+        self.heatmap_preview.statistics_label.show()
 
     def _reset_heatmap_zoom(self):
         if not self.heatmap_preview._base_pixmap.isNull():
@@ -3454,18 +4086,13 @@ class MainWindow(QMainWindow):
             return
 
         self._analysis_tab_states = {
-            self.tab_widget.indexOf(tab): self.tab_widget.isTabEnabled(self.tab_widget.indexOf(tab))
+            tab: tab.isEnabled()
             for tab in (self.load_tab, self.mask_tab, self.check_alignment_tab)
         }
-        for index in self._analysis_tab_states:
-            self.tab_widget.setTabEnabled(index, False)
+        for tab in self._analysis_tab_states:
+            self._set_tab_content_enabled(tab, False)
         self.analysis_settings_group.setEnabled(False)
         self.analyze_button.setEnabled(False)
-        self.cancel_analysis_button.setEnabled(True)
-        self.cancel_analysis_button.setText("Cancel analysis")
-        self.cancel_analysis_button.show()
-        self.analysis_progress_label.setText("Starting analysis...")
-        self.analysis_progress_bar.setValue(0)
         self.status_label.setText("Analysis in progress. The previous report remains visible until it completes.")
 
         self._analysis_thread = AnalysisThread(
@@ -3474,6 +4101,8 @@ class MainWindow(QMainWindow):
             self.analysis_options,
             self,
         )
+        self._analysis_started_mask_revision = self._mask_revision
+        self._begin_progress(self._analysis_thread, self.cancel_analysis, "Starting analysis...")
         self._analysis_thread.progress.connect(self._analysis_progress)
         self._analysis_thread.finished.connect(self._analysis_finished)
         self._analysis_thread.start()
@@ -3484,9 +4113,9 @@ class MainWindow(QMainWindow):
         if self._analysis_thread is None:
             return
         self._analysis_thread.cancel_requested.set()
-        self.cancel_analysis_button.setEnabled(False)
-        self.cancel_analysis_button.setText("Cancelling...")
-        self.analysis_progress_label.setText("Cancelling analysis...")
+        if self._progress_thread is self._analysis_thread:
+            self.cancel_progress_button.setEnabled(False)
+            self.unified_progress_label.setText("Cancelling analysis...")
         self._refresh_disabled_tooltips()
 
     @Slot(int, int, str)
@@ -3494,9 +4123,10 @@ class MainWindow(QMainWindow):
         """Display the current analysis stage and estimated midpoint progress."""
         if self._analysis_thread is not None and self._analysis_thread.cancel_requested.is_set():
             return
-        self.analysis_progress_bar.setValue(((2 * task - 1) * 100 + total) // (2 * total))
         suffix = " (closing when finished)" if self._close_after_analysis else ""
-        self.analysis_progress_label.setText(f"{description} ({task}/{total}).{suffix}")
+        if self._progress_thread is self._analysis_thread:
+            self.unified_progress_bar.setValue(((2 * task - 1) * 100 + total) // (2 * total))
+            self.unified_progress_label.setText(f"{description} ({task}/{total}).{suffix}")
 
     def _analysis_finished(self):
         """Publish successful results and restore controls after the worker finishes."""
@@ -3504,35 +4134,39 @@ class MainWindow(QMainWindow):
         self._analysis_thread = None
         self.analysis_settings_group.setEnabled(True)
         self.analyze_button.setEnabled(True)
-        self.cancel_analysis_button.hide()
-        for index, enabled in self._analysis_tab_states.items():
-            self.tab_widget.setTabEnabled(index, enabled)
+        for tab, enabled in self._analysis_tab_states.items():
+            self._set_tab_content_enabled(tab, enabled)
         try:
             if thread.error is not None:
                 raise RuntimeError(thread.error)
             if thread.cancel_requested.is_set():
                 self.status_label.setText("Analysis cancelled. The previous report is unchanged.")
-                self.analysis_progress_label.setText("Analysis cancelled.")
+                if self._progress_thread is thread:
+                    self.unified_progress_label.setText("Analysis cancelled.")
                 return
             summary_lines = self.dict_to_string(thread.result, indent=" "*4, section_break="\n"+("-" * 64)+"\n")
-            self._set_heatmap_results(thread.heatmaps, thread.heatmap_masks)
+            self._set_heatmap_results(thread.heatmaps, thread.heatmap_masks, thread.options, thread.heatmap_statistics)
             self.report.setPlainText(summary_lines + "\n")
+            self._analysis_snapshot = thread.options.to_dict()
+            self._analysis_mask_revision = self._analysis_started_mask_revision
             if not thread.after_images:
                 noun = "image" if len(thread.before_images) == 1 else "images"
                 self.status_label.setText(f"Analysis complete. The report describes the {noun}.")
             else:
                 self.status_label.setText("Analysis complete. The report compares the before and after images.")
-            self.analysis_progress_label.setText(f"Analysis complete ({thread.total_tasks}/{thread.total_tasks}).")
-            self.analysis_progress_bar.setValue(100)
+            if self._progress_thread is thread:
+                self.unified_progress_bar.setValue(100)
+                self.unified_progress_label.setText(f"Analysis complete ({thread.total_tasks}/{thread.total_tasks}).")
             for tab in (self.image_results_tab,):
-                self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), True)
-            if not self._close_after_analysis:
-                self.tab_widget.setCurrentWidget(self.analysis_options_tab)
+                self._set_tab_content_enabled(tab, True)
         except Exception as exc:
             self.status_label.setText("Analysis failed. The previous report is unchanged.")
-            self.analysis_progress_label.setText(f"Analysis failed. {self.analysis_progress_label.text()}")
+            if self._progress_thread is thread:
+                self.unified_progress_label.setText("Analysis failed.")
+            self._finish_progress(thread)
             QMessageBox.critical(self, "Analysis failed", f"Unable to analyze the images:\n{exc}")
         finally:
+            self._finish_progress(thread)
             self._refresh_disabled_tooltips()
             thread.deleteLater()
             if self._close_after_analysis:

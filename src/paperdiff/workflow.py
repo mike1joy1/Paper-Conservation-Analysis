@@ -17,9 +17,10 @@ from PIL import Image
 from skimage.color import deltaE_ciede94, deltaE_ciede2000, deltaE_cmc
 
 from .analysis import compute_deltas, compute_ink_mask
+from .heatmaps import CHANNEL_METRICS, HEATMAP_METRICS
 from .image_state import analysis_options, image_data_colour
 
-__all__ = ["image_analysis", "describe_region_change"]
+__all__ = ["image_analysis", "describe_region_change", "heatmap_report_statistics"]
 
 def save_rgb_image(arr, folder, name, ext="png"):
     """
@@ -715,6 +716,69 @@ def _format_configured_data(raw_data, paper_text, ink_text, channels, use_masks,
                     for name, (value, uncertainty) in data["delta_e"].items()
                 }
     return result
+
+
+def heatmap_report_statistics(before_images, after_images, options, masks, report, check_cancelled=None):
+    """Prepare report-equivalent statistics for each heatmap metric and region."""
+    images = {f"b{index}": image for index, image in enumerate(before_images, start=1)}
+    images.update({f"a{index}": image for index, image in enumerate(after_images, start=1)})
+    before_keys = [key for key in images if key.startswith("b")]
+    after_keys = [key for key in images if key.startswith("a")]
+    if masks is None:
+        regions = {"both": None}
+    else:
+        paper, ink = masks
+        regions = {"both": paper | ink, "paper": paper, "ink": ink}
+    results = {region: {} for region in regions}
+    selected = set(options.heatmap_metrics)
+    for space, channels, metrics, heading, distance_heading, distance_fn in (
+        ("sRGB", ("R", "G", "B"), HEATMAP_METRICS[:2] + HEATMAP_METRICS[6:9],
+         "Overall change in sRGB colour space", "Colour Difference (sRGB)", rgb_distance_dict),
+        ("CEILAB", ("L*", "a*", "b*"), HEATMAP_METRICS[2:6] + HEATMAP_METRICS[9:12],
+         "Overall change in CEILAB (L*a*b*) colour space", "Perceptual Colour Difference (ΔE)", delta_e_dict),
+    ):
+        requested = selected.intersection(metrics)
+        if not requested:
+            continue
+        pixels = None
+        for region, mask in regions.items():
+            if check_cancelled is not None:
+                check_cancelled()
+            if mask is not None and not np.any(mask):
+                results[region] = None
+                continue
+            report_region = "Whole image" if masks is None else region.title()
+            data = report.get(heading, {}).get(report_region)
+            if data is None:
+                if pixels is None:
+                    pixel_space = "rgb" if space == "sRGB" else "lab"
+                    pixels = {key: image.get_pixels(pixel_space) for key, image in images.items()}
+                shape = next(iter(pixels.values())).shape
+                region_mask = np.ones(shape, dtype=bool) if mask is None else np.broadcast_to(mask[..., None], shape)
+                region_masks = dict.fromkeys(images, region_mask)
+                scale = options.srgb_scale if space == "sRGB" else _ceilab_channel_scale(options)
+                raw = _compare_configured_images(
+                    pixels, region_masks, region_masks, False, before_keys, after_keys,
+                    scale, distance_fn, check_cancelled, None, space,
+                )
+                channel_dps, delta_dp = _channel_decimals(options, space)
+                data = _format_configured_data(
+                    raw, (), (), channels, False, channel_dps, distance_heading, delta_dp,
+                )["Whole image"]
+            for metric in requested:
+                if metric in CHANNEL_METRICS:
+                    results[region][metric] = {
+                        section: (
+                            data[section]["Colour Average"][metric].strip(),
+                            data[section]["Colour Standard Deviation"][metric].strip(),
+                        )
+                        for section in ("Before", "After", "Change")
+                    }
+                else:
+                    results[region][metric] = {
+                        "Change": (data["Change"][distance_heading][metric.ljust(6)].strip(), None),
+                    }
+    return results
 
 
 def _image_report_data(image, paper_mask, ink_mask):

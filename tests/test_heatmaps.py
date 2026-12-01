@@ -88,18 +88,20 @@ def test_worker_and_viewer_use_combined_masks_and_signed_changes(monkeypatch):
     window._set_heatmap_results(thread.heatmaps, thread.heatmap_masks)
     window._select_heatmap("R")
     assert window.heatmap_absolute_checkbox.isEnabled()
-    assert window.heatmap_start.value() < 0 < window.heatmap_end.value()
-    window.heatmap_greyscale_radio.setChecked(True)
+    assert window._heatmap_scale_values["low"] < 0 < window._heatmap_scale_values["high"]
+    window.heatmap_palette.setCurrentText("Greyscale")
     window.heatmap_region_buttons["paper"].setChecked(True)
     pixels = window.heatmap_preview._base_pixmap.toImage()
     assert pixels.pixelColor(0, 0).red() == 0
-    assert pixels.pixelColor(1, 0).red() == 127
+    assert pixels.pixelColor(1, 0).red() == 0
     window.heatmap_absolute_checkbox.setChecked(True)
-    assert window.heatmap_start.value() == 0
+    assert window._heatmap_scale_values["low"] == 0
+    assert window._heatmap_scale_values["high"] == pytest.approx(25.5)
     assert window.heatmap_preview._base_pixmap.toImage().pixelColor(0, 0).red() == 255
     window._select_heatmap("ΔE76")
     assert not window.heatmap_absolute_checkbox.isEnabled()
-    window.heatmap_end.setValue(window.heatmap_start.value())
+    window._set_heatmap_scale_value("low", 1)
+    window._set_heatmap_scale_value("high", 0)
     assert window.heatmap_preview.text() == "Invalid heatmap scale."
     window.close()
 

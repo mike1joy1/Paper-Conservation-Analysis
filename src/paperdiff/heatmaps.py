@@ -10,6 +10,35 @@ HEATMAP_METRICS = (
 )
 CHANNEL_METRICS = frozenset(("R", "G", "B", "L*", "a*", "b*"))
 
+HEATMAP_PALETTES = {
+    "Viridis": ("#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"),
+    "Magma": ("#000004", "#51127c", "#b73779", "#fc8961", "#fcfdbf"),
+    "Plasma": ("#0d0887", "#7e03a8", "#cc4778", "#f89540", "#f0f921"),
+    "Cividis": ("#00224e", "#434e6c", "#7d7c78", "#bcae6c", "#fee838"),
+    "Greyscale": ("#000000", "#ffffff"),
+}
+
+
+def heatmap_value_bounds(metric, options, absolute=False):
+    """Return conservative bounds for changes between normalised sRGB images."""
+    if metric in CHANNEL_METRICS:
+        if metric in ("R", "G", "B"):
+            maximum = abs(options.srgb_scale)
+        elif metric == "L*":
+            maximum = abs(options.ceilab_l_scale)
+        else:
+            maximum = 2 * abs(options.ceilab_ab_scale)
+        return (0.0 if absolute else -maximum, maximum)
+    maxima = {
+        "sRGB Euclidean": 100 * np.sqrt(3),
+        "sRGB redmean": 300.0,
+        "ΔE76": np.sqrt(100**2 + 256**2 + 256**2),
+        "ΔE94": np.sqrt(100**2 + 256**2 + 256**2),
+        "ΔE2000": 1000.0,
+        "ΔE CMC": 2000.0,
+    }
+    return 0.0, float(maxima[metric])
+
 
 def calculate_heatmaps(before_images, after_images, options, progress=None, check_cancelled=None):
     """Compare the per-pixel mean of each side in the selected colour spaces."""
@@ -75,14 +104,21 @@ def calculate_heatmaps(before_images, after_images, options, progress=None, chec
     return {metric: results[metric] for metric in HEATMAP_METRICS if metric in results}
 
 
-def render_heatmap(values, start, end, start_colour, end_colour, mask=None):
-    """Render a linear colour scale; excluded pixels are shown in mid-grey."""
+def render_heatmap(values, start, end, start_colour, end_colour, mask=None, *, palette=None):
+    """Render a colour scale; excluded pixels are shown in mid-grey."""
     if not np.isfinite(start) or not np.isfinite(end) or start >= end:
         raise ValueError("Heatmap scale start must be less than its end.")
     fraction = np.clip((np.asarray(values) - start) / (end - start), 0, 1)[..., None]
-    low = np.asarray(start_colour, dtype=np.float32)
-    high = np.asarray(end_colour, dtype=np.float32)
-    image = low + fraction * (high - low)
+    if palette is None:
+        low = np.asarray(start_colour, dtype=np.float32)
+        high = np.asarray(end_colour, dtype=np.float32)
+        image = low + fraction * (high - low)
+    else:
+        stops = np.asarray(palette, dtype=np.float32)
+        position = fraction[..., 0] * (len(stops) - 1)
+        index = np.minimum(position.astype(np.intp), len(stops) - 2)
+        weight = (position - index)[..., None]
+        image = stops[index] + weight * (stops[index + 1] - stops[index])
     if mask is not None:
         image[~np.asarray(mask, dtype=bool)] = 0.5
     return image
