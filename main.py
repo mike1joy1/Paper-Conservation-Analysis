@@ -173,6 +173,41 @@ class ImageLoadingThread(QThread):
             self.error = traceback.format_exc()
 
 
+def make_preview_qimage(file_path):
+    """Read an image file and return a thumbnail QImage (safe to create off the UI thread)."""
+    with Image.open(file_path) as image:
+        image.thumbnail((468, 352))
+        rgb = image.convert("RGB")
+        return QImage(rgb.tobytes(), rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888).copy()
+
+
+class ImageUploadThread(QThread):
+    """Read the thumbnails of uploaded image files without accessing UI widgets."""
+
+    progress = Signal(int, int, str, str)
+
+    def __init__(self, paths, parent=None):
+        """Snapshot the paths and initialise results and cancellation state."""
+        super().__init__(parent)
+        self.paths = list(paths)
+        self.cancel_requested = Event()
+        self.previews = []
+        self.errors = []
+        self.error = None
+
+    def run(self):
+        """Prepare a preview per file; unreadable files are recorded and skipped."""
+        total = len(self.paths)
+        for index, path in enumerate(self.paths, start=1):
+            if self.cancel_requested.is_set():
+                break
+            self.progress.emit(index, total, path, "Adding images")
+            try:
+                self.previews.append((path, make_preview_qimage(path)))
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                self.errors.append(f"{Path(path).name}: {exc}")
+
+
 class AnalysisThread(QThread):
     """Run the analysis without accessing UI widgets."""
 
@@ -467,10 +502,14 @@ class CardGridArea(QScrollArea):
 
     SPACING = 10
     MARGIN = 10
+    files_dropped = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._cards = []
+        self._placeholder = None
+        self._drop_overlay = None
+        self.accepted_suffixes = None
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -486,12 +525,86 @@ class CardGridArea(QScrollArea):
         self.setWidget(self._container)
         self._container.setAutoFillBackground(False)
 
+    def enable_file_drops(self, suffixes):
+        """Accept dropped files with the given suffixes and report them through files_dropped."""
+        self.accepted_suffixes = {suffix.lower() for suffix in suffixes}
+        self.setAcceptDrops(True)
+
+    def set_placeholder(self, symbol, text):
+        """Show a centred symbol and hint while the area has no cards."""
+        if self._placeholder is None:
+            self._placeholder = QLabel(self.viewport())
+            self._placeholder.setAlignment(Qt.AlignCenter)
+            self._placeholder.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self._placeholder.setStyleSheet("background: transparent; border: none;")
+        self._placeholder.setText(
+            f"<div style='font-size: 56px; color: gray;'>{symbol}</div>"
+            f"<div style='font-size: 15px; color: gray;'>{text}</div>"
+        )
+        self._update_placeholder()
+
+    def _update_placeholder(self):
+        """Keep the placeholder sized to the viewport and visible only when there are no cards."""
+        if self._placeholder is not None:
+            self._placeholder.setGeometry(self.viewport().rect())
+            self._placeholder.setVisible(not self._cards)
+
+    def _set_drop_highlight(self, active):
+        """Outline and tint the whole area while a supported drag hovers over it."""
+        if self._drop_overlay is None:
+            self._drop_overlay = QFrame(self.viewport())
+            self._drop_overlay.setObjectName("dropOverlay")
+            self._drop_overlay.setAttribute(Qt.WA_TransparentForMouseEvents)
+            highlight = self.palette().highlight().color()
+            self._drop_overlay.setStyleSheet(
+                f"#dropOverlay {{ background: rgba({highlight.red()}, {highlight.green()}, {highlight.blue()}, 40);"
+                f" border: 2px dashed {highlight.name()}; border-radius: 6px; }}"
+            )
+        self._drop_overlay.setGeometry(self.viewport().rect())
+        self._drop_overlay.setVisible(active)
+        if active:
+            self._drop_overlay.raise_()
+
+    def _dropped_paths(self, event):
+        """Return the local files in a drag event that have an accepted suffix."""
+        if self.accepted_suffixes is None or not event.mimeData().hasUrls():
+            return []
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        return [path for path in paths if Path(path).suffix.lower() in self.accepted_suffixes]
+
+    def dragEnterEvent(self, event):
+        """Accept drags that carry at least one supported image file."""
+        if self._dropped_paths(event):
+            event.acceptProposedAction()
+            self._set_drop_highlight(True)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        """Keep accepting a supported drag while it moves over the area."""
+        if self._dropped_paths(event):
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        """Remove the highlight when the drag leaves the area."""
+        self._set_drop_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        """Report the dropped image files."""
+        self._set_drop_highlight(False)
+        paths = self._dropped_paths(event)
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+
     def add_card(self, card):
         """Append a card and re-flow the grid."""
         self._cards.append(card)
         card.setParent(self._container)
         card.show()
         self._reflow()
+        self._update_placeholder()
 
     def remove_card(self, card):
         """Remove a card and re-flow the grid."""
@@ -500,6 +613,7 @@ class CardGridArea(QScrollArea):
             self._grid.removeWidget(card)
             card.deleteLater()
             self._reflow()
+            self._update_placeholder()
 
     def cards(self):
         """Return the cards in grid order."""
@@ -535,6 +649,9 @@ class CardGridArea(QScrollArea):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._reflow()
+        self._update_placeholder()
+        if self._drop_overlay is not None and self._drop_overlay.isVisible():
+            self._drop_overlay.setGeometry(self.viewport().rect())
 
 
 class ImageCardWidget(QFrame):
@@ -1244,6 +1361,20 @@ class MainWindow(QMainWindow):
 
         for index in range(1, self.tab_widget.count()):
             self.tab_widget.setTabEnabled(index, False)
+        self._lock_load_controls()
+        self.load_progress_bar.setValue(0)
+        self.load_status_label.setText(status_text)
+
+        default_colours = image_data_colour("default").reference_colours
+        reference_colours = {key: dict(default_colours) for key in paths}
+        self._loading_thread = ImageLoadingThread(paths, reference_colours, self)
+        self._loading_thread.progress.connect(self._load_progress)
+        self._loading_thread.finished.connect(self._load_finished)
+        self._loading_thread.start()
+        self._refresh_disabled_tooltips()
+
+    def _lock_load_controls(self):
+        """Grey out the load tab while a background task runs, leaving only the cancel button active."""
         self.upload_button.setEnabled(False)
         self.remove_unselected_button.setEnabled(False)
         self.remove_unloaded_button.setEnabled(False)
@@ -1258,16 +1389,6 @@ class MainWindow(QMainWindow):
         self.cancel_load_button.setEnabled(True)
         self.cancel_load_button.setText("Cancel loading")
         self.cancel_load_button.show()
-        self.load_progress_bar.setValue(0)
-        self.load_status_label.setText(status_text)
-
-        default_colours = image_data_colour("default").reference_colours
-        reference_colours = {key: dict(default_colours) for key in paths}
-        self._loading_thread = ImageLoadingThread(paths, reference_colours, self)
-        self._loading_thread.progress.connect(self._load_progress)
-        self._loading_thread.finished.connect(self._load_finished)
-        self._loading_thread.start()
-        self._refresh_disabled_tooltips()
 
     def _file_name_for(self, image_id):
         """Return the file name of an uploaded image for status messages."""
@@ -1402,7 +1523,8 @@ class MainWindow(QMainWindow):
         layout, content = self._split_tab(page)
 
         # Left panel controls
-        file_group, file_layout = self._make_settings_group("Image settings")
+        file_group, file_layout = self._make_settings_group("Load images")
+        self._add_options_heading(file_layout, "Add images")
         self.upload_button = QPushButton("Upload images")
         self.upload_button.setToolTip("Select one or more images to add them to the workspace.")
         self.upload_button.clicked.connect(self._on_upload_images_clicked)
@@ -1448,6 +1570,11 @@ class MainWindow(QMainWindow):
 
         # Right panel: scrollable area with wrapping image cards
         self.image_cards_area = CardGridArea()
+        self.image_cards_area.enable_file_drops((".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"))
+        self.image_cards_area.files_dropped.connect(self._on_images_dropped)
+        self.image_cards_area.set_placeholder(
+            "\u2B06", "Drag and drop images here<br>or click <b>Upload images</b> to add them"
+        )
         content.setContentsMargins(0, 0, 0, 0)
         content.addWidget(self.image_cards_area)
 
@@ -1472,25 +1599,58 @@ class MainWindow(QMainWindow):
         )
         if not paths:
             return
-        
-        for path in paths:
-            self._add_image_card(path)
-        
-        self._update_load_tab_state()
-    
-    def _add_image_card(self, file_path: str):
+        self._start_upload(paths)
+
+    def _on_images_dropped(self, paths):
+        """Add dropped image files as cards, unless an image load is running."""
+        if self._loading_thread is None:
+            self._start_upload(paths)
+
+    def _start_upload(self, paths):
+        """Read the files' previews on a worker thread, reporting progress on the load progress bar."""
+        self._lock_load_controls()
+        self.load_progress_bar.setValue(0)
+        self.load_status_label.setText(f"Adding images (1/{len(paths)}).")
+        self._loading_thread = ImageUploadThread(paths, self)
+        self._loading_thread.progress.connect(self._load_progress)
+        self._loading_thread.finished.connect(self._upload_finished)
+        self._loading_thread.start()
+        self._refresh_disabled_tooltips()
+
+    def _upload_finished(self):
+        """Add a card for each prepared preview and restore the controls."""
+        thread = self._loading_thread
+        self._loading_thread = None
+        try:
+            for path, qimage in thread.previews:
+                self._add_image_card(path, qimage)
+            self.upload_button.setEnabled(True)
+            self.cancel_load_button.hide()
+            self._update_load_tab_state()
+            if thread.errors:
+                self.load_status_label.setText("Some images could not be added.")
+                QMessageBox.critical(self, "Image preview failed", "Unable to load:\n" + "\n".join(thread.errors))
+            elif thread.cancel_requested.is_set():
+                self.load_status_label.setText("Adding images cancelled.")
+            else:
+                self.load_progress_bar.setValue(100)
+                count = len(thread.previews)
+                self.load_status_label.setText(f"Images added ({count}/{count}).")
+        finally:
+            self._refresh_disabled_tooltips()
+            thread.deleteLater()
+            if self._close_after_loading:
+                self.close()
+
+    def _add_image_card(self, file_path: str, qimage=None):
         """Create and add an image card for the given file path."""
         try:
-            with Image.open(file_path) as image:
-                image.thumbnail((468, 352))
-                rgb = image.convert("RGB")
-                data = rgb.tobytes()
-                qimage = QImage(data, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888).copy()
-                pixmap = QPixmap.fromImage(qimage)
+            if qimage is None:
+                qimage = make_preview_qimage(file_path)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Image preview failed", f"Unable to load image:\n{exc}")
             return
-
+        pixmap = QPixmap.fromImage(qimage)
         # Generate unique image ID
         image_id = str(self.next_image_id)
         self.next_image_id += 1
