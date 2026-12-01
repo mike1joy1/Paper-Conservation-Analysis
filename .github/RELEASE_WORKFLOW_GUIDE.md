@@ -31,7 +31,7 @@ git push origin v1.0.0
 - **Trigger**: Tags matching `v*` (e.g., `v1.0.0`, `v2.1.3`)
 - **Environment**: Windows (required for exe building)
 - **Python Version**: 3.11
-- **Build Method**: PyInstaller using `main.spec`
+- **Build Method**: PyInstaller using `main.py` with `src` on its search path
 - **Output**: Executable placed in `dist/` folder
 
 ## 🔧 Customization
@@ -50,12 +50,11 @@ Change this line in the workflow:
 prerelease: false  # Set to true for pre-release versions
 ```
 
-### Generate a new .spec file
-If your project structure changes, regenerate it:
+### Change PyInstaller options
+Edit the build command in `.github/workflows/build-release.yml`. The current command produces a single windowed executable:
 ```bash
-pyinstaller main.py
+pyinstaller --onefile --windowed --paths src main.py
 ```
-Then commit the updated `main.spec`.
 
 ## 🔐 Permissions
 
@@ -66,4 +65,4 @@ The workflow uses `GITHUB_TOKEN` which is automatically provided by GitHub Actio
 - Your `main.py` must be your app's entry point
 - All dependencies must be in `requirements.txt`
 - PyInstaller must be in `requirements.txt` (already is!)
-- The `.spec` file determines the exe configuration
+- The workflow's PyInstaller command determines the exe configuration

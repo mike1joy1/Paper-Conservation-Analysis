@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write
     
     steps:
       - name: Checkout code
@@ -26,18 +28,14 @@ jobs:
       
       - name: Build exe with PyInstaller
         run: |
-          pyinstaller main.spec
-      
-      - name: Get tag name
-        id: tag
-        run: echo "tag=${GITHUB_REF#refs/tags/}" >> $env:GITHUB_OUTPUT
+          pyinstaller --onefile --windowed --paths src main.py
       
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
-          files: dist/**/*.exe
+          files: dist/*.exe
           draft: false
           prerelease: false
-          tag_name: ${{ steps.tag.outputs.tag }}
+          tag_name: ${{ github.ref_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
