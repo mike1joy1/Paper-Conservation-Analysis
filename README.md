@@ -12,7 +12,7 @@ This app is designed for a simple conservation workflow:
 - Review and adjust masks for paper and ink regions
 - Check image alignment visually
 - Configure the options on the **Analysis** tab and click **Analyse**
-- View the data report in **Results data**; **Image results** is reserved for future image outputs
+- View the data report on **Analysis** and any selected heatmaps on **Image results**
 
 Image labels follow the selected configuration: Image; B and A; B1, B2 and A; or B, A1 and A2.
 
@@ -26,6 +26,7 @@ Image labels follow the selected configuration: Image; B and A; B1, B2 and A; or
 - Use a second before or after image to estimate variation between replicate measurements
 - Optionally compare using masks and combined masks
 - Generate a readable analysis summary for each comparison
+- Compare every pixel of the average before and after images with selectable colour-distance and channel-change heatmaps
 
 ## Requirements
 
@@ -72,6 +73,8 @@ This project assumes the images have already been colour corrected and aligned a
 For a side with two images, colour averages and standard deviations are averaged and reported ± half their absolute difference. The change uses the same replicate variation. Mean-colour distances are calculated for each before–after pair and reported as their average ± half their absolute difference. With one image on each side, no replicate-based ± is reported. RGB distances use the report's 0–100 channel scale; redmean weights are calculated from the mean red channel on the conventional 0–255 scale. RGB Euclidean and redmean distances are not CIELAB ΔE values and should not be compared directly with them.
 
 Single-image analysis reports mean colours and standard deviations for the whole image or its masked paper and ink regions. It does not report before/after changes or colour distances; combined masks are unavailable.
+
+Enable **Per-pixel comparison** and select the heatmap comparisons to calculate. Images must have the same resolution; when masks are used, **Combined mask** must be enabled. For each pixel, the images on each side are averaged separately in the relevant colour space, and the after average is compared with the before average. Channel changes use the configured report scales; RGB distances use the report's 0–100 scale and CIELAB distances use standard CIELAB units. The image viewer can show signed or absolute channel changes, change the scale endpoints and colours, and display the combined paper mask, ink mask, or their union. Excluded pixels are grey. Scale endpoints default to the displayed data range including zero. The grid division controls are reserved for future use and do not affect these per-pixel heatmaps.
 
 Selecting a new image or changing the image configuration requires loading the selected set again before masking, alignment, or analysis. Changing configurations clears the middle image selection because its role may have changed. Starting a load clears previously loaded images, masks, combined masks, previews, and the previous report while retaining selected image paths and settings.
 

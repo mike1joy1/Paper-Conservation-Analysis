@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor
 from scipy.ndimage import binary_erosion
 
 from .loading import load_image
+from .heatmaps import HEATMAP_METRICS
 
 __all__ = ["analysis_options", "image_data_colour", "mask_to_colour_image"]
 
@@ -49,6 +50,7 @@ class analysis_options:
         self.images_aligned = False
         self.mean_comparison = True
         self.per_pixel_comparison = False
+        self.heatmap_metrics = tuple(HEATMAP_METRICS)
         self.heatmap_grid_size_x = 50
         self.heatmap_grid_size_y = 50
         self.dec_places = 1
@@ -71,6 +73,7 @@ class analysis_options:
             "images_aligned": self.images_aligned,
             "mean_comparison": self.mean_comparison,
             "per_pixel_comparison": self.per_pixel_comparison,
+            "heatmap_metrics": self.heatmap_metrics,
             "heatmap_grid_size_x": self.heatmap_grid_size_x,
             "heatmap_grid_size_y": self.heatmap_grid_size_y
         }

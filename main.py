@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
     QCheckBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -56,6 +57,7 @@ from PySide6.QtWidgets import (
 )
 
 from paperdiff.image_state import analysis_options, image_data_colour, mask_to_colour_image
+from paperdiff.heatmaps import CHANNEL_METRICS, HEATMAP_METRICS, calculate_heatmaps, render_heatmap
 from paperdiff.loading import load_image
 from paperdiff.stats import verdict_for_region
 from paperdiff.workflow import describe_region_change, image_analysis
@@ -222,6 +224,8 @@ class AnalysisThread(QThread):
         self.images = dict(enumerate(images))
         self.options = copy(options)
         self.result = None
+        self.heatmaps = {}
+        self.heatmap_masks = None
         self.error = None
         self.cancel_requested = Event()
         self.use_intersection = len(images) > 1 and self.options.use_masks and self.options.intersection_mask
@@ -230,6 +234,10 @@ class AnalysisThread(QThread):
             2 + int(self.options.show_image_data) + int(self.use_intersection)
             + colour_tasks * (int(self.options.rgb_comparison) + int(self.options.lab_comparison))
         )
+        if self.options.per_pixel_comparison:
+            metrics = set(self.options.heatmap_metrics)
+            self.total_tasks += len(metrics) + int(bool(metrics & set(HEATMAP_METRICS[:2] + HEATMAP_METRICS[6:9])))
+            self.total_tasks += int(bool(metrics & set(HEATMAP_METRICS[2:6] + HEATMAP_METRICS[9:12])))
         self.current_task = 0
 
     def _start_task(self, description):
@@ -256,9 +264,22 @@ class AnalysisThread(QThread):
                 self.before_images, self.after_images, self.options,
                 progress=self._start_task, check_cancelled=self._check_cancelled
             )
+            if self.options.per_pixel_comparison:
+                self.heatmaps = calculate_heatmaps(
+                    self.before_images, self.after_images, self.options,
+                    progress=self._start_task, check_cancelled=self._check_cancelled,
+                )
+                if self.options.use_masks and any(
+                    any(image.masks_exists.values()) for image in self.images.values()
+                ):
+                    self.heatmap_masks = (
+                        _as_bool_mask(self.options.int_paper_mask),
+                        _as_bool_mask(self.options.int_ink_mask),
+                    )
             self._check_cancelled()
         except AnalysisCancelled:
             self.result = None
+            self.heatmaps = {}
         except Exception:
             self.error = traceback.format_exc()
 
@@ -888,6 +909,10 @@ class MainWindow(QMainWindow):
         self._analysis_thread = None
         self._close_after_analysis = False
         self._alignment_tab_visited = False
+        self.heatmaps = {}
+        self.heatmap_masks = None
+        self.current_heatmap = None
+        self.heatmap_colours = [QColor("blue"), QColor("red")]
         
         # New dynamic image selection model
         self.loaded_images = {}  # {image_id: {"path": str, "pixmap": QPixmap, "is_before": bool, "is_after": bool}}
@@ -925,7 +950,7 @@ class MainWindow(QMainWindow):
             (self.mask_tab, "Generate paper and ink masks."),
             (self.check_alignment_tab, "Inspect image alignment."),
             (self.analysis_options_tab, "Configure and run analysis, and view the data report."),
-            (self.image_results_tab, "Image results are reserved for a future feature."),
+            (self.image_results_tab, "View per-pixel comparison heatmaps."),
         ))
         for tab, tooltip in self._base_tab_tooltips.items():
             self.tab_widget.setTabToolTip(self.tab_widget.indexOf(tab), tooltip)
@@ -990,6 +1015,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'per_pixel_comparison_checkbox') and widget is self.per_pixel_comparison_checkbox:
             if not self._after_ids():
                 return "comparison requires at least one after image"
+            if not self._images_have_identical_resolution():
+                return "images must have the same resolution"
             return "enable Combined mask or turn off Use masks"
         
         if (self.mask_tab.isAncestorOf(widget) or (hasattr(self, 'use_masks_checkbox') and widget is self.use_masks_checkbox)) and hasattr(self, 'use_mask_checkbox') and not self.use_mask_checkbox.isChecked():
@@ -1254,8 +1281,6 @@ class MainWindow(QMainWindow):
     def _apply_image_mode_ui(self):
         """Update the analysis text and options after the set of loaded images has changed."""
         comparison = bool(self._after_ids())
-        if hasattr(self, "analysis_settings_group"):
-            self.analysis_settings_group.setTitle("Comparison settings" if comparison else "Analysis settings")
         for widget, single_text, comparison_text in (
             (self.rgb_comparison_checkbox, "sRGB analysis", "sRGB comparison"),
             (self.lab_comparison_checkbox, "CEILAB analysis", "CEILAB comparison"),
@@ -1271,6 +1296,7 @@ class MainWindow(QMainWindow):
         self.analysis_progress_bar.setValue(0)
         self.analysis_progress_label.setText("Load the selected images before analysis.")
         self.report.clear()
+        self._set_heatmap_results({}, None)
         for tab in (self.mask_tab, self.check_alignment_tab, self.analysis_options_tab, self.image_results_tab):
             self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), False)
 
@@ -1303,6 +1329,7 @@ class MainWindow(QMainWindow):
         self._sync_mask_cards()
         self._rebuild_alignment_buttons()
         self.report.clear()
+        self._set_heatmap_results({}, None)
         self.analysis_progress_bar.setValue(0)
         for tab in (self.image_results_tab,):
             self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), False)
@@ -1524,7 +1551,7 @@ class MainWindow(QMainWindow):
 
         # Left panel controls
         file_group, file_layout = self._make_settings_group("Load images")
-        self._add_options_heading(file_layout, "Add images")
+        self._add_options_heading(file_layout, "Add / remove images")
         self.upload_button = QPushButton("Upload images")
         self.upload_button.setToolTip("Select one or more images to add them to the workspace.")
         self.upload_button.clicked.connect(self._on_upload_images_clicked)
@@ -1538,7 +1565,6 @@ class MainWindow(QMainWindow):
         self.remove_unloaded_button.setToolTip("Remove all images that have not been loaded.")
         self.remove_unloaded_button.setEnabled(False)
         self.remove_unloaded_button.clicked.connect(self._remove_unloaded_images)
-        self._add_options_heading(file_layout, "Remove images")
         file_layout.addLayout(self._button_row(self.remove_unselected_button, self.remove_unloaded_button))
         layout.addWidget(file_group)
         layout.addSpacing(10)
@@ -2857,9 +2883,6 @@ class MainWindow(QMainWindow):
         intersection_enabled = (
             options.use_masks and len(self._active_image_keys()) > 1 and self._images_have_identical_resolution()
         )
-        per_pixel_enabled = bool(self._after_ids()) and not (options.use_masks and not options.intersection_mask)
-        heatmap_enabled = options.per_pixel_comparison and per_pixel_enabled
-
         if hasattr(self, "intersection_mask_checkbox"):
             if not intersection_enabled:
                 self.analysis_options.intersection_mask = False
@@ -2868,6 +2891,8 @@ class MainWindow(QMainWindow):
                 self.intersection_mask_checkbox.blockSignals(False)
             self.intersection_mask_checkbox.setEnabled(intersection_enabled)
 
+        per_pixel_enabled = (bool(self._after_ids()) and self._images_have_identical_resolution()
+                             and not (options.use_masks and not options.intersection_mask))
         if hasattr(self, "per_pixel_comparison_checkbox"):
             if not per_pixel_enabled:
                 self.analysis_options.per_pixel_comparison = False
@@ -2875,6 +2900,10 @@ class MainWindow(QMainWindow):
                 self.per_pixel_comparison_checkbox.setChecked(False)
                 self.per_pixel_comparison_checkbox.blockSignals(False)
             self.per_pixel_comparison_checkbox.setEnabled(per_pixel_enabled)
+
+        heatmap_enabled = options.per_pixel_comparison and per_pixel_enabled
+        for checkbox in getattr(self, "heatmap_metric_checkboxes", {}).values():
+            checkbox.setEnabled(heatmap_enabled)
 
         if hasattr(self, "heatmap_grid_slider_x"):
             if not heatmap_enabled:
@@ -2910,7 +2939,13 @@ class MainWindow(QMainWindow):
         self.report.setPlaceholderText("Analysis summary will appear here.")
         content.addWidget(self.report)
 
-        self.analysis_settings_group, options_layout = self._make_settings_group("Comparison settings")
+        self.analysis_settings_group = QWidget()
+        options_layout = QVBoxLayout(self.analysis_settings_group)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        options_layout.setSpacing(10)
+
+        debug_group, debug_layout = self._make_settings_group("Debug data")
+        options_layout.addWidget(debug_group)
 
         self.show_anaysis_options_checkbox = QCheckBox("Show analysis options")
         self.show_anaysis_options_checkbox.setToolTip("Include the selected analysis settings in the results report.")
@@ -2918,8 +2953,7 @@ class MainWindow(QMainWindow):
         self.show_anaysis_options_checkbox.toggled.connect(
             lambda checked: self.analysis_options.sync_from_ui(show_analysis_options=checked)
         )
-        self._add_options_heading(options_layout, "Debug data")
-        options_layout.addWidget(self.show_anaysis_options_checkbox)
+        debug_layout.addWidget(self.show_anaysis_options_checkbox)
 
         self.show_image_data_checkbox = QCheckBox("Show image data")
         self.show_image_data_checkbox.setToolTip("Include image dimensions and mask pixel counts in the results report.")
@@ -2927,29 +2961,72 @@ class MainWindow(QMainWindow):
         self.show_image_data_checkbox.toggled.connect(
             lambda checked: self.analysis_options.sync_from_ui(show_image_data=checked)
         )
-        options_layout.addWidget(self.show_image_data_checkbox)
+        debug_layout.addWidget(self.show_image_data_checkbox)
+
+        masks_group, masks_layout = self._make_settings_group("Masks")
+        options_layout.addWidget(masks_group)
+
+        self.use_masks_checkbox = QCheckBox("Use masks")
+        self.use_masks_checkbox.setToolTip(
+            "Compare paper and ink separately using their masks. Enable Use mask on the Mask tab first."
+        )
+        self.use_masks_checkbox.setChecked(self.analysis_options.use_masks)
+        self.use_masks_checkbox.toggled.connect(
+            lambda checked: (
+                self.analysis_options.sync_from_ui(use_masks=checked),
+                self._refresh_analysis_options_state(),
+            )
+        )
+        masks_layout.addWidget(self.use_masks_checkbox)
+
+        self.intersection_mask_checkbox = QCheckBox("Combined mask")
+        self.intersection_mask_checkbox.setToolTip(
+            "Compare only pixels included in the corresponding mask in all selected images. "
+            "Requires all images to have the same resolution."
+        )
+        self.intersection_mask_checkbox.setChecked(self.analysis_options.intersection_mask)
+        self.intersection_mask_checkbox.toggled.connect(
+            lambda checked: (
+                self.analysis_options.sync_from_ui(intersection_mask=checked),
+                self._refresh_analysis_options_state(),
+            )
+        )
+        masks_layout.addWidget(self.intersection_mask_checkbox)
+
+        mean_group, mean_layout = self._make_settings_group("Whole image (average)")
+        options_layout.addWidget(mean_group)
+
+        self.mean_comparison_checkbox = QCheckBox("Mean comparison")
+        self.mean_comparison_checkbox.setToolTip("Compare average colours and report their differences.")
+        self.mean_comparison_checkbox.setChecked(self.analysis_options.mean_comparison)
+        self.mean_comparison_checkbox.toggled.connect(
+            lambda checked: self.analysis_options.sync_from_ui(mean_comparison=checked)
+        )
+        mean_layout.addWidget(self.mean_comparison_checkbox)
 
         self.rgb_comparison_checkbox = QCheckBox("sRGB comparison")
-        self.rgb_comparison_checkbox.setToolTip("Include sRGB colour comparisons in the results.")
+        self.rgb_comparison_checkbox.setToolTip("Include sRGB colour statistics and mean comparisons in the report.")
         self.rgb_comparison_checkbox.setChecked(self.analysis_options.rgb_comparison)
         self.rgb_comparison_checkbox.toggled.connect(
             lambda checked: self.analysis_options.sync_from_ui(rgb_comparison=checked)
         )
-        self._add_options_heading(options_layout, "Colour space")
-        options_layout.addWidget(self.rgb_comparison_checkbox)
+        self._add_options_heading(mean_layout, "Colour space")
+        mean_layout.addWidget(self.rgb_comparison_checkbox)
 
         self.lab_comparison_checkbox = QCheckBox("CEILAB comparison")
-        self.lab_comparison_checkbox.setToolTip("Include CEILAB colour comparisons in the results.")
+        self.lab_comparison_checkbox.setToolTip("Include CEILAB colour statistics and mean comparisons in the report.")
         self.lab_comparison_checkbox.setChecked(self.analysis_options.lab_comparison)
         self.lab_comparison_checkbox.toggled.connect(
             lambda checked: self.analysis_options.sync_from_ui(lab_comparison=checked)
         )
-        options_layout.addWidget(self.lab_comparison_checkbox)
+        mean_layout.addWidget(self.lab_comparison_checkbox)
 
         self.srgb_scale_label = QLabel(f"sRGB scale: {self.analysis_options.srgb_scale:.1f}")
-        self.srgb_scale_label.setToolTip("Set the scale for sRGB values (at 1.0, values range 0-1).")
-        self._add_options_heading(options_layout, "Scales")
-        options_layout.addWidget(self.srgb_scale_label)
+        self.srgb_scale_label.setToolTip(
+            "Set the scale for sRGB values (at 1.0, values range 0-1). Also applies to heatmap channels."
+        )
+        self._add_options_heading(mean_layout, "Scales")
+        mean_layout.addWidget(self.srgb_scale_label)
         
         scale_row_srgb = QHBoxLayout()
         self.srgb_scale_slider = QSlider(Qt.Horizontal)
@@ -2987,18 +3064,18 @@ class MainWindow(QMainWindow):
         scale_row_srgb.addWidget(self.srgb_scale_slider)
         scale_row_srgb.addWidget(self.srgb_scale_input)
         self._add_scale_reset_button(scale_row_srgb, "srgb_scale", self.srgb_scale_slider, self.srgb_scale_input)
-        options_layout.addLayout(scale_row_srgb)
+        mean_layout.addLayout(scale_row_srgb)
 
         self.ceilab_scale_controls = {}
         for attr, title, tip, default in (
             ("ceilab_l_scale", "CEILAB L* scale",
-             "L* is shown from 0 to this value (CIELAB L* nominally spans 0-100).", "100.0"),
+             "L* is shown from 0 to this value (CIELAB L* nominally spans 0-100). Also applies to heatmap channels.", "100.0"),
             ("ceilab_ab_scale", "CEILAB a*/b* scale",
-             "a* and b* are shown from minus to plus this value (commonly clamped to -128..127).", "128.0"),
+             "a* and b* are shown from minus to plus this value (commonly clamped to -128..127). Also applies to heatmap channels.", "128.0"),
         ):
             label = QLabel(f"{title}: {getattr(self.analysis_options, attr):.1f}")
             label.setToolTip(tip)
-            options_layout.addWidget(label)
+            mean_layout.addWidget(label)
 
             row = QHBoxLayout()
             slider = QSlider(Qt.Horizontal)
@@ -3036,48 +3113,15 @@ class MainWindow(QMainWindow):
             row.addWidget(slider)
             row.addWidget(line_edit)
             self._add_scale_reset_button(row, attr, slider, line_edit)
-            options_layout.addLayout(row)
+            mean_layout.addLayout(row)
             self.ceilab_scale_controls[attr] = (label, title, slider, line_edit)
 
-        self.use_masks_checkbox = QCheckBox("Use masks")
-        self.use_masks_checkbox.setToolTip(
-            "Compare paper and ink separately using their masks. Enable Use mask on the Mask tab first."
-        )
-        self.use_masks_checkbox.setChecked(self.analysis_options.use_masks)
-        self.use_masks_checkbox.toggled.connect(
-            lambda checked: (
-                self.analysis_options.sync_from_ui(use_masks=checked),
-                self._refresh_analysis_options_state(),
-            )
-        )
-        self._add_options_heading(options_layout, "Masks")
-        options_layout.addWidget(self.use_masks_checkbox)
-
-        self.intersection_mask_checkbox = QCheckBox("Combined mask")
-        self.intersection_mask_checkbox.setToolTip(
-            "Compare only pixels included in the corresponding mask in all selected images. "
-            "Requires all images to have the same resolution."
-        )
-        self.intersection_mask_checkbox.setChecked(self.analysis_options.intersection_mask)
-        self.intersection_mask_checkbox.toggled.connect(
-            lambda checked: (
-                self.analysis_options.sync_from_ui(intersection_mask=checked),
-                self._refresh_analysis_options_state(),
-            )
-        )
-        options_layout.addWidget(self.intersection_mask_checkbox)
-
-        self.mean_comparison_checkbox = QCheckBox("Mean comparison")
-        self.mean_comparison_checkbox.setToolTip("Compare average colours and report their differences.")
-        self.mean_comparison_checkbox.setChecked(self.analysis_options.mean_comparison)
-        self.mean_comparison_checkbox.toggled.connect(
-            lambda checked: self.analysis_options.sync_from_ui(mean_comparison=checked)
-        )
-        self._add_options_heading(options_layout, "Micro / macro analysis")
-        options_layout.addWidget(self.mean_comparison_checkbox)
-
+        heatmap_group, heatmap_layout = self._make_settings_group("Per-pixel (heatmap)")
+        options_layout.addWidget(heatmap_group)
         self.per_pixel_comparison_checkbox = QCheckBox("Per-pixel comparison")
-        self.per_pixel_comparison_checkbox.setToolTip("Per-pixel comparison and heatmaps are not yet available.")
+        self.per_pixel_comparison_checkbox.setToolTip(
+            "Compare the average before and after images at every pixel and create heatmaps."
+        )
         self.per_pixel_comparison_checkbox.setChecked(self.analysis_options.per_pixel_comparison)
         self.per_pixel_comparison_checkbox.toggled.connect(
             lambda checked: (
@@ -3085,11 +3129,25 @@ class MainWindow(QMainWindow):
                 self._refresh_analysis_options_state(),
             )
         )
-        options_layout.addWidget(self.per_pixel_comparison_checkbox)
+        heatmap_layout.addWidget(self.per_pixel_comparison_checkbox)
 
+        self.heatmap_metric_checkboxes = {}
+        for metric in HEATMAP_METRICS:
+            if metric == HEATMAP_METRICS[0]:
+                self._add_options_heading(heatmap_layout, "Colour space change")
+            elif metric == HEATMAP_METRICS[6]:
+                self._add_options_heading(heatmap_layout, "Channel change")
+            checkbox = QCheckBox(metric)
+            checkbox.setToolTip(f"Calculate the {metric} per-pixel heatmap.")
+            checkbox.setChecked(metric in self.analysis_options.heatmap_metrics)
+            checkbox.toggled.connect(self._update_heatmap_metrics)
+            heatmap_layout.addWidget(checkbox)
+            self.heatmap_metric_checkboxes[metric] = checkbox
+
+        self._add_options_heading(heatmap_layout, "Grid divisions (future)")
         self.heatmap_grid_slider_x = QSlider(Qt.Horizontal)
         self.heatmap_grid_slider_x.setToolTip(
-            "Set the planned number of heatmap divisions across the image. Heatmaps are not yet available."
+            "Reserved for future heatmap grid divisions; current heatmaps use every pixel."
         )
         self.heatmap_grid_slider_x.setRange(2, 1000)
         self.heatmap_grid_slider_x.setValue(self.analysis_options.heatmap_grid_size_x)
@@ -3101,13 +3159,13 @@ class MainWindow(QMainWindow):
         self.heatmap_grid_slider_x.valueChanged.connect(
             lambda value: heatmap_label_x.setText(f"Heatmap x divisions: {value}")
         )
-        options_layout.addWidget(heatmap_label_x)
-        options_layout.addLayout(self._slider_with_editor(
+        heatmap_layout.addWidget(heatmap_label_x)
+        heatmap_layout.addLayout(self._slider_with_editor(
             self.heatmap_grid_slider_x, analysis_options().heatmap_grid_size_x))
 
         self.heatmap_grid_slider_y = QSlider(Qt.Horizontal)
         self.heatmap_grid_slider_y.setToolTip(
-            "Set the planned number of heatmap divisions down the image. Heatmaps are not yet available."
+            "Reserved for future heatmap grid divisions; current heatmaps use every pixel."
         )
         self.heatmap_grid_slider_y.setRange(2, 1000)
         self.heatmap_grid_slider_y.setValue(self.analysis_options.heatmap_grid_size_y)
@@ -3119,11 +3177,19 @@ class MainWindow(QMainWindow):
         self.heatmap_grid_slider_y.valueChanged.connect(
             lambda value: heatmap_label_y.setText(f"Heatmap y divisions: {value}")
         )
-        options_layout.addWidget(heatmap_label_y)
-        options_layout.addLayout(self._slider_with_editor(
+        heatmap_layout.addWidget(heatmap_label_y)
+        heatmap_layout.addLayout(self._slider_with_editor(
             self.heatmap_grid_slider_y, analysis_options().heatmap_grid_size_y))
 
-        layout.addWidget(self.analysis_settings_group)
+        settings_scroll = QScrollArea()
+        settings_scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        settings_scroll.viewport().setAutoFillBackground(False)
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QFrame.NoFrame)
+        settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        settings_scroll.setWidget(self.analysis_settings_group)
+        self.analysis_settings_group.setAutoFillBackground(False)
+        layout.addWidget(settings_scroll, 1)
         self.analyze_button = QPushButton("Analyse")
         self.analyze_button.setToolTip("Run the selected analysis on the loaded images.")
         self.analyze_button.clicked.connect(self.analyze_images)
@@ -3153,14 +3219,208 @@ class MainWindow(QMainWindow):
         self._refresh_analysis_options_state()
         return page
 
+    def _update_heatmap_metrics(self):
+        self.analysis_options.heatmap_metrics = tuple(
+            metric for metric, checkbox in self.heatmap_metric_checkboxes.items() if checkbox.isChecked()
+        )
+
     def _create_image_results_tab(self):
-        """Tab 5: reserve a place for future image results."""
+        """Create the per-pixel heatmap viewer."""
         page = QWidget()
         layout, content = self._split_tab(page)
-        label = QLabel("Image results are not available yet.")
-        label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        content.addWidget(label)
+        settings, settings_layout = self._make_settings_group("Heatmap settings")
+
+        self._add_options_heading(settings_layout, "Colours")
+        colour_group = QButtonGroup(page)
+        self.heatmap_greyscale_radio = QRadioButton("Greyscale")
+        self.heatmap_colour_radio = QRadioButton("Coloured scale")
+        self.heatmap_greyscale_radio.setToolTip("Use black at the start and white at the end of the scale.")
+        self.heatmap_colour_radio.setToolTip("Use the selected start and end colours.")
+        colour_group.addButton(self.heatmap_greyscale_radio)
+        colour_group.addButton(self.heatmap_colour_radio)
+        self.heatmap_colour_radio.setChecked(True)
+        settings_layout.addWidget(self.heatmap_greyscale_radio)
+        settings_layout.addWidget(self.heatmap_colour_radio)
+        self.heatmap_colour_buttons = []
+        for index, name in enumerate(("Start", "End")):
+            button = QPushButton()
+            button.setToolTip(f"Choose the {name.lower()} colour of the coloured scale.")
+            button.clicked.connect(lambda checked=False, i=index: self._choose_heatmap_colour(i))
+            self.heatmap_colour_buttons.append(button)
+            settings_layout.addWidget(button)
+        self._update_heatmap_colour_buttons()
+        self.heatmap_colour_radio.toggled.connect(self._display_heatmap)
+
+        self._add_options_heading(settings_layout, "Scale")
+        self.heatmap_start = QDoubleSpinBox()
+        self.heatmap_end = QDoubleSpinBox()
+        for name, spin in (("Start", self.heatmap_start), ("End", self.heatmap_end)):
+            spin.setDecimals(3)
+            spin.setRange(-1000000, 1000000)
+            spin.setSingleStep(0.1)
+            spin.setToolTip(f"Set the value mapped to the {name.lower()} colour.")
+            row = QHBoxLayout()
+            row.addWidget(QLabel(name))
+            row.addWidget(spin)
+            settings_layout.addLayout(row)
+            spin.valueChanged.connect(self._heatmap_scale_changed)
+        self.heatmap_start.setValue(0)
+        self.heatmap_end.setValue(1)
+        self.heatmap_scale_error = QLabel("Scale start must be less than end.")
+        self.heatmap_scale_error.setWordWrap(True)
+        self.heatmap_scale_error.hide()
+        settings_layout.addWidget(self.heatmap_scale_error)
+        self.heatmap_absolute_checkbox = QCheckBox("Absolute change")
+        self.heatmap_absolute_checkbox.setToolTip("Show the magnitude instead of the signed channel change.")
+        self.heatmap_absolute_checkbox.toggled.connect(self._reset_heatmap_scale)
+        settings_layout.addWidget(self.heatmap_absolute_checkbox)
+
+        self._add_options_heading(settings_layout, "Region")
+        self.heatmap_region_group = QButtonGroup(page)
+        self.heatmap_region_buttons = {}
+        for name in ("Both", "Paper", "Ink"):
+            radio = QRadioButton(name)
+            radio.setToolTip(f"Show pixels in the combined {name.lower()} mask.")
+            self.heatmap_region_group.addButton(radio)
+            radio.toggled.connect(lambda checked: self._reset_heatmap_scale() if checked else None)
+            settings_layout.addWidget(radio)
+            self.heatmap_region_buttons[name.lower()] = radio
+        self.heatmap_region_buttons["both"].setChecked(True)
+        layout.addWidget(settings)
+
+        self.heatmap_buttons = {}
+        self.heatmap_button_row = QHBoxLayout()
+        self.heatmap_button_row.setContentsMargins(0, 0, 0, 0)
+        self.heatmap_button_row.setAlignment(Qt.AlignLeft)
+        button_container = QWidget()
+        button_container.setLayout(self.heatmap_button_row)
+        button_scroll = QScrollArea()
+        button_scroll.setWidget(button_container)
+        button_scroll.setWidgetResizable(True)
+        button_scroll.setFrameShape(QFrame.NoFrame)
+        button_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        button_scroll.setFixedHeight(34)
+        reset_zoom = QPushButton("Reset zoom")
+        reset_zoom.setToolTip("Fit the heatmap to the preview and reset its position.")
+        reset_zoom.clicked.connect(self._reset_heatmap_zoom)
+        selector = QHBoxLayout()
+        selector.addWidget(button_scroll, 1)
+        selector.addWidget(reset_zoom)
+        content.addLayout(selector)
+        self.heatmap_preview = ZoomableLabel("No per-pixel heatmaps available.")
+        self.heatmap_preview.setAlignment(Qt.AlignCenter)
+        self.heatmap_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.heatmap_preview.setMinimumSize(200, 120)
+        self.heatmap_preview.setStyleSheet("border: 1px solid #888; background: #262626;")
+        content.addWidget(self.heatmap_preview)
         return page
+
+    def _update_heatmap_colour_buttons(self):
+        for index, button in enumerate(self.heatmap_colour_buttons):
+            name = ("Start", "End")[index]
+            self._apply_button_colour(button, self.heatmap_colours[index])
+            button.setText(f"{name} colour: {self.heatmap_colours[index].name()}")
+
+    def _choose_heatmap_colour(self, index):
+        colour = QColorDialog.getColor(self.heatmap_colours[index], self, "Select heatmap colour")
+        if colour.isValid():
+            self.heatmap_colours[index] = colour
+            self._update_heatmap_colour_buttons()
+            self._display_heatmap()
+
+    def _set_heatmap_results(self, heatmaps, masks):
+        self.heatmaps = heatmaps
+        self.heatmap_masks = masks
+        for button in self.heatmap_buttons.values():
+            self.heatmap_button_row.removeWidget(button)
+            button.deleteLater()
+        self.heatmap_buttons = {}
+        for metric in heatmaps:
+            button = QPushButton(metric)
+            button.setCheckable(True)
+            button.setToolTip(f"Show the {metric} heatmap.")
+            button.clicked.connect(lambda checked=False, value=metric: self._select_heatmap(value))
+            self.heatmap_button_row.addWidget(button)
+            self.heatmap_buttons[metric] = button
+        for radio in self.heatmap_region_buttons.values():
+            radio.setEnabled(masks is not None)
+        self.heatmap_region_buttons["both"].setChecked(True)
+        self.current_heatmap = next(iter(heatmaps), None)
+        if self.current_heatmap is None:
+            self.heatmap_preview.clear()
+            self.heatmap_preview.setText("No per-pixel heatmaps available.")
+            self.heatmap_absolute_checkbox.setEnabled(False)
+        else:
+            self._select_heatmap(self.current_heatmap)
+            self._reset_heatmap_zoom()
+
+    def _select_heatmap(self, metric):
+        self.current_heatmap = metric
+        for name, button in self.heatmap_buttons.items():
+            button.setChecked(name == metric)
+        self.heatmap_absolute_checkbox.setEnabled(metric in CHANNEL_METRICS)
+        self._reset_heatmap_scale()
+
+    def _heatmap_values_and_mask(self):
+        values = self.heatmaps[self.current_heatmap]
+        if self.current_heatmap in CHANNEL_METRICS and self.heatmap_absolute_checkbox.isChecked():
+            values = np.abs(values)
+        mask = None
+        if self.heatmap_masks is not None:
+            paper, ink = self.heatmap_masks
+            if self.heatmap_region_buttons["paper"].isChecked():
+                mask = paper
+            elif self.heatmap_region_buttons["ink"].isChecked():
+                mask = ink
+            else:
+                mask = paper | ink
+        return values, mask
+
+    def _reset_heatmap_scale(self):
+        if self.current_heatmap not in self.heatmaps:
+            return
+        values, mask = self._heatmap_values_and_mask()
+        included = values if mask is None else values[mask]
+        if included.size:
+            low, high = float(np.min(included)), float(np.max(included))
+            low, high = min(0.0, low), max(0.0, high)
+        else:
+            low, high = 0.0, 1.0
+        if high - low < 0.001:
+            high = low + 1.0
+        self.heatmap_start.blockSignals(True)
+        self.heatmap_end.blockSignals(True)
+        self.heatmap_start.setValue(low)
+        self.heatmap_end.setValue(high)
+        self.heatmap_start.blockSignals(False)
+        self.heatmap_end.blockSignals(False)
+        self._display_heatmap()
+
+    def _heatmap_scale_changed(self):
+        self._display_heatmap()
+
+    def _display_heatmap(self):
+        if not hasattr(self, "heatmap_preview") or self.current_heatmap not in self.heatmaps:
+            return
+        start, end = self.heatmap_start.value(), self.heatmap_end.value()
+        valid = start < end
+        self.heatmap_scale_error.setVisible(not valid)
+        for button in self.heatmap_colour_buttons:
+            button.setEnabled(self.heatmap_colour_radio.isChecked())
+        if not valid:
+            self.heatmap_preview.clear()
+            self.heatmap_preview.setText("Invalid heatmap scale.")
+            return
+        colours = self.heatmap_colours if self.heatmap_colour_radio.isChecked() else (QColor("black"), QColor("white"))
+        rgb = [np.array(colour.getRgb()[:3], dtype=np.float32) / 255.0 for colour in colours]
+        values, mask = self._heatmap_values_and_mask()
+        self._preview_from_array(self.heatmap_preview, render_heatmap(values, start, end, *rgb, mask))
+
+    def _reset_heatmap_zoom(self):
+        if not self.heatmap_preview._base_pixmap.isNull():
+            self.heatmap_preview._auto_fit_zoom = True
+            self.heatmap_preview._apply_fit_zoom()
+            self.heatmap_preview._refresh_zoomed_pixmap()
 
     def dict_to_string(self, d, indent=" "*4, section_break="", _level=0):
         """Convert a nested dict to an indented string.
@@ -3188,6 +3448,9 @@ class MainWindow(QMainWindow):
             return
         if not self._images_ready() or any(self.images[key].pixels.get("rgb") is None for key in self._active_image_keys()):
             QMessageBox.warning(self, "Missing input", "Load the selected images before running the analysis.")
+            return
+        if self.analysis_options.per_pixel_comparison and not self.analysis_options.heatmap_metrics:
+            QMessageBox.warning(self, "Missing heatmap comparison", "Select at least one heatmap comparison.")
             return
 
         self._analysis_tab_states = {
@@ -3252,6 +3515,7 @@ class MainWindow(QMainWindow):
                 self.analysis_progress_label.setText("Analysis cancelled.")
                 return
             summary_lines = self.dict_to_string(thread.result, indent=" "*4, section_break="\n"+("-" * 64)+"\n")
+            self._set_heatmap_results(thread.heatmaps, thread.heatmap_masks)
             self.report.setPlainText(summary_lines + "\n")
             if not thread.after_images:
                 noun = "image" if len(thread.before_images) == 1 else "images"

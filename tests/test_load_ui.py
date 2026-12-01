@@ -5,10 +5,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PIL import Image
-from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QHelpEvent
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
+from PySide6.QtGui import QColor, QHelpEvent, QPalette
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QFileDialog, QMessageBox, QPushButton, QRadioButton, QSlider, QToolTip
+from PySide6.QtWidgets import QApplication, QCheckBox, QFileDialog, QGroupBox, QLabel, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSlider, QToolTip
 
 import main
 import paperdiff.image_state as image_state
@@ -58,9 +58,74 @@ def test_all_app_controls_have_tooltips(window):
     missing = [control.text() if hasattr(control, "text") else type(control).__name__
                for control in controls if not control.toolTip().strip()]
     assert not missing, f"Controls without tooltips: {missing}"
-    assert "not yet available" in window.per_pixel_comparison_checkbox.toolTip()
-    assert "not yet available" in window.heatmap_grid_slider_x.toolTip()
-    assert "not yet available" in window.heatmap_grid_slider_y.toolTip()
+    assert "every pixel" in window.per_pixel_comparison_checkbox.toolTip()
+    assert "future" in window.heatmap_grid_slider_x.toolTip()
+    assert "future" in window.heatmap_grid_slider_y.toolTip()
+
+
+def test_analysis_settings_are_grouped_by_comparison_type(window):
+    def widgets(layout):
+        for index in range(layout.count()):
+            item = layout.itemAt(index)
+            if item.widget() is not None:
+                yield item.widget()
+            elif item.layout() is not None:
+                yield from widgets(item.layout())
+
+    groups = list(widgets(window.analysis_settings_group.layout()))
+    assert all(isinstance(group, QGroupBox) for group in groups)
+    assert [group.title() for group in groups] == [
+        "Debug data", "Masks", "Whole image (average)", "Per-pixel (heatmap)",
+    ]
+    debug, masks, mean, heatmap = groups
+    assert debug.isAncestorOf(window.show_anaysis_options_checkbox)
+    assert debug.isAncestorOf(window.show_image_data_checkbox)
+    assert masks.isAncestorOf(window.use_masks_checkbox)
+    assert masks.isAncestorOf(window.intersection_mask_checkbox)
+    mean_widgets = list(widgets(mean.layout()))
+    mean_labels = {widget.text(): widget for widget in mean_widgets if isinstance(widget, QLabel)}
+    mean_entries = [
+        window.mean_comparison_checkbox, mean_labels["Colour space"],
+        window.rgb_comparison_checkbox, window.lab_comparison_checkbox,
+        mean_labels["Scales"], window.srgb_scale_label,
+    ]
+    assert [mean_widgets.index(widget) for widget in mean_entries] == sorted(
+        mean_widgets.index(widget) for widget in mean_entries
+    )
+    heatmap_widgets = list(widgets(heatmap.layout()))
+    heatmap_labels = {widget.text(): widget for widget in heatmap_widgets if isinstance(widget, QLabel)}
+    heatmap_entries = [
+        window.per_pixel_comparison_checkbox, heatmap_labels["Colour space change"],
+        window.heatmap_metric_checkboxes["sRGB Euclidean"], window.heatmap_metric_checkboxes["ΔE CMC"],
+        heatmap_labels["Channel change"], window.heatmap_metric_checkboxes["R"],
+        window.heatmap_metric_checkboxes["b*"], heatmap_labels["Grid divisions (future)"],
+    ]
+    assert [heatmap_widgets.index(widget) for widget in heatmap_entries] == sorted(
+        heatmap_widgets.index(widget) for widget in heatmap_entries
+    )
+    assert "heatmap" in window.srgb_scale_label.toolTip()
+
+
+def test_analysis_settings_scroll_background_is_transparent(window):
+    scroll = window.analysis_options_tab.findChild(QScrollArea)
+    parent = scroll.parentWidget()
+    parent_palette = parent.palette()
+    parent_palette.setColor(QPalette.Window, QColor("#43a54e"))
+    parent.setPalette(parent_palette)
+    parent.setAutoFillBackground(True)
+    content = scroll.widget()
+    content_palette = content.palette()
+    content_palette.setColor(QPalette.Window, QColor("#be1261"))
+    content.setPalette(content_palette)
+    window.tab_widget.setTabEnabled(window.tab_widget.indexOf(window.analysis_options_tab), True)
+    window.tab_widget.setCurrentWidget(window.analysis_options_tab)
+    window.show()
+    QApplication.processEvents()
+
+    first_group = content.layout().itemAt(0).widget()
+    gap = scroll.viewport().mapTo(window, QPoint(1, first_group.y() + first_group.height() + 4))
+    assert not content.autoFillBackground()
+    assert window.grab().toImage().pixelColor(gap) == QColor("#43a54e")
 
 
 def test_image_configuration_radios_are_compact(window):

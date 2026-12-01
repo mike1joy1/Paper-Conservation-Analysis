@@ -1,0 +1,88 @@
+"""Per-pixel comparisons and heatmap rendering."""
+
+import numpy as np
+from skimage.color import deltaE_ciede94, deltaE_ciede2000, deltaE_cmc
+
+
+HEATMAP_METRICS = (
+    "sRGB Euclidean", "sRGB redmean", "ΔE76", "ΔE94", "ΔE2000", "ΔE CMC",
+    "R", "G", "B", "L*", "a*", "b*",
+)
+CHANNEL_METRICS = frozenset(("R", "G", "B", "L*", "a*", "b*"))
+
+
+def calculate_heatmaps(before_images, after_images, options, progress=None, check_cancelled=None):
+    """Compare the per-pixel mean of each side in the selected colour spaces."""
+    if not before_images or not after_images:
+        raise ValueError("Per-pixel comparison requires before and after images.")
+    selected = tuple(options.heatmap_metrics)
+    if not selected or any(metric not in HEATMAP_METRICS for metric in selected):
+        raise ValueError("Select at least one valid heatmap comparison.")
+    shapes = [image.get_pixels("rgb").shape for image in before_images + after_images]
+    if len(set(shapes)) != 1:
+        raise ValueError("Per-pixel comparison requires images with the same resolution.")
+
+    results = {}
+    for space, metrics in (
+        ("rgb", HEATMAP_METRICS[:2] + HEATMAP_METRICS[6:9]),
+        ("lab", HEATMAP_METRICS[2:6] + HEATMAP_METRICS[9:12]),
+    ):
+        requested = [metric for metric in metrics if metric in selected]
+        if not requested:
+            continue
+        if check_cancelled:
+            check_cancelled()
+        if progress:
+            progress(f"Averaging {space.upper()} images for heatmaps")
+        # Accumulate without stacking all replicas into another large array.
+        def average(images):
+            total = np.zeros_like(images[0].get_pixels(space), dtype=np.float64)
+            for image in images:
+                if check_cancelled:
+                    check_cancelled()
+                total += image.get_pixels(space)
+            return total / len(images)
+
+        before, after = average(before_images), average(after_images)
+        change = after - before
+        for metric in requested:
+            if check_cancelled:
+                check_cancelled()
+            if progress:
+                progress(f"Calculating {metric} heatmap")
+            if metric == "sRGB Euclidean":
+                values = np.linalg.norm(change * 100.0, axis=-1)
+            elif metric == "sRGB redmean":
+                dr, dg, db = np.moveaxis(change * 100.0, -1, 0)
+                red_mean = (before[..., 0] + after[..., 0]) * 255.0 / 2.0
+                values = np.sqrt((2 + red_mean / 256) * dr**2 + 4 * dg**2
+                                 + (2 + (255 - red_mean) / 256) * db**2)
+            elif metric == "ΔE76":
+                values = np.linalg.norm(change, axis=-1)
+            elif metric == "ΔE94":
+                values = deltaE_ciede94(before, after)
+            elif metric == "ΔE2000":
+                values = deltaE_ciede2000(before, after)
+            elif metric == "ΔE CMC":
+                values = deltaE_cmc(before, after)
+            else:
+                index = ("R", "G", "B").index(metric) if space == "rgb" else ("L*", "a*", "b*").index(metric)
+                scale = options.srgb_scale if space == "rgb" else (
+                    options.ceilab_l_scale / 100 if index == 0 else options.ceilab_ab_scale / 128
+                )
+                values = change[..., index] * scale
+            results[metric] = np.asarray(values, dtype=np.float32)
+    return {metric: results[metric] for metric in HEATMAP_METRICS if metric in results}
+
+
+def render_heatmap(values, start, end, start_colour, end_colour, mask=None):
+    """Render a linear colour scale; excluded pixels are shown in mid-grey."""
+    if not np.isfinite(start) or not np.isfinite(end) or start >= end:
+        raise ValueError("Heatmap scale start must be less than its end.")
+    fraction = np.clip((np.asarray(values) - start) / (end - start), 0, 1)[..., None]
+    low = np.asarray(start_colour, dtype=np.float32)
+    high = np.asarray(end_colour, dtype=np.float32)
+    image = low + fraction * (high - low)
+    if mask is not None:
+        image[~np.asarray(mask, dtype=bool)] = 0.5
+    return image

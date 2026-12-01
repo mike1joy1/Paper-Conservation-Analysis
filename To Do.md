@@ -1,20 +1,10 @@
 # TO DO
 
-## Heatmaps
-- Generate heatmaps and find way to display and save
-
-## Data
-- Roughness measure for different scales (using convolutions / blur at different scales and taking the SD)
-
-## Normals
+## Analysis
 - Normals/depthmap mode plan
+- Roughness measure for different scales (using convolutions / blur at different scales and taking the SD)
+- Ink bleeding changes (mask differences)
 
 ## UI
 - Export results (csv?)
 - Export heatmaps (png?)
-
-## Batch
-- Batch mode plan - folder structure for holistic cross compare or only file name match
-- Batch make masks - select folders, set generation settings, save masks
-- Batch analyse images - select folders containing images and optional masks, set analysis options, output csv and heatmaps
-
