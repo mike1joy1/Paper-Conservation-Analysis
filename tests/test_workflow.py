@@ -6,7 +6,19 @@ import pytest
 import paperdiff.workflow as workflow
 from paperdiff.image_state import analysis_options, image_data_colour
 from paperdiff.loading import load_image
-from paperdiff.workflow import delta_e_dict, describe_region_change, image_analysis_b1_b2_a, rgb_distance_dict
+from paperdiff.workflow import delta_e_dict, describe_region_change, image_analysis, rgb_distance_dict
+
+
+def image_analysis_b1_b2_a(b1, b2, a, op, progress=None, check_cancelled=None, mode="two_before"):
+    """Run the analysis for one of the original fixed before/after groupings."""
+    groups = {
+        "single": ([b1], []),
+        "one_each": ([b1], [a]),
+        "two_before": ([b1, b2], [a]),
+        "two_after": ([b1], [b2, a]),
+    }
+    before, after = groups[mode]
+    return image_analysis(before, after, op, progress=progress, check_cancelled=check_cancelled)
 
 
 @pytest.mark.skip(reason="Tests obsolete workflow API - current API uses image_data_colour objects")
@@ -97,7 +109,7 @@ def test_analysis_progress_follows_enabled_tasks_without_changing_results(rgb, l
         if enabled:
             expected.append(f"Analysing {colour_space} colours")
             for region in ("paper", "ink"):
-                for image in ("Before Image 1", "Before Image 2", "After Image"):
+                for image in ("B1", "B2", "A1"):
                     expected.append(f"Analysing {colour_space} {region}: {image}")
     assert stages == expected
     assert result == baseline
@@ -144,11 +156,11 @@ def test_rgb_distances_in_report_with_before_uncertainty(use_masks):
 @pytest.mark.parametrize(
     ("mode", "before", "after", "change", "distance", "image_names"),
     [
-        ("one_each", "25.5", "127.5", "+102.0", "40.00", {"Before", "After"}),
+        ("one_each", "25.5", "127.5", "+102.0", "40.00", {"Before image 1", "After image 1"}),
         ("two_before", "51.0  (±25.5)", "127.5", "+76.5  (±25.5)",
-         "30.00  (±10.00)", {"Before 1", "Before 2", "After"}),
+         "30.00  (±10.00)", {"Before image 1", "Before image 2", "After image 1"}),
         ("two_after", "25.5", "102.0  (±25.5)", "+76.5  (±25.5)",
-         "30.00  (±10.00)", {"Before", "After 1", "After 2"}),
+         "30.00  (±10.00)", {"Before image 1", "After image 1", "After image 2"}),
     ],
 )
 def test_image_configurations_report_replicate_uncertainty(mode, before, after, change, distance, image_names):
@@ -244,7 +256,7 @@ def test_single_image_analysis_checks_cancellation_during_statistics():
     stages = []
 
     def check_cancelled():
-        if "Analysing sRGB paper: Image" in stages:
+        if "Analysing sRGB paper: B1" in stages:
             raise RuntimeError("cancelled")
 
     with pytest.raises(RuntimeError, match="cancelled"):
@@ -313,4 +325,59 @@ def test_ceilab_scales_map_l_to_zero_to_x_and_ab_to_minus_x_to_x():
     assert float(average["b*"]) == pytest.approx(lab[2] / 128, abs=1e-3)
     assert 0 <= float(average["L*"]) <= 1
     assert -1 <= float(average["a*"]) <= 1 and -1 <= float(average["b*"]) <= 1
+
+
+def _red_image(red):
+    image = image_data_colour("image")
+    image.pixels["rgb"] = np.full((1, 2, 3), 0.0, dtype=np.float32)
+    image.pixels["rgb"][..., 0] = red
+    image.clear_masks()
+    return image
+
+
+def test_many_before_and_after_images_are_averaged_with_half_range_uncertainty():
+    options = analysis_options()
+    options.use_masks = False
+    options.show_image_data = True
+    options.lab_comparison = False
+    options.dec_places = 2
+    befores = [_red_image(red) for red in (0.1, 0.2, 0.5)]
+    afters = [_red_image(red) for red in (0.6, 0.8, 0.7, 0.9)]
+    stages = []
+
+    result = image_analysis(befores, afters, options, progress=stages.append)
+
+    assert set(result["Image Data"]) == {
+        f"{group} image {n}" for group, count in (("Before", 3), ("After", 4)) for n in range(1, count + 1)
+    }
+    region = result["Overall change in sRGB colour space"]["Whole image"]
+    def value_and_uncertainty(text):
+        value, uncertainty = text.replace(")", "").split("(±")
+        return float(value), float(uncertainty)
+
+    assert value_and_uncertainty(region["Before"]["Colour Average"]["R"]) == pytest.approx((68.0, 51.0), abs=0.06)
+    assert value_and_uncertainty(region["After"]["Colour Average"]["R"]) == pytest.approx((191.25, 38.25), abs=0.06)
+    assert value_and_uncertainty(region["Change"]["Colour Average"]["R"]) == pytest.approx((123.25, 63.75), abs=0.06)
+    distance = region["Change"]["Colour Difference (sRGB)"]["sRGB Euclidean"]
+    assert "±" in distance
+    assert len([stage for stage in stages if stage.startswith("Analysing sRGB paper:")]) == 7
+
+
+def test_several_before_images_without_after_report_only_image_statistics():
+    options = analysis_options()
+    options.use_masks = False
+    options.lab_comparison = False
+    options.dec_places = 1
+
+    result = image_analysis([_red_image(0.2), _red_image(0.6)], [], options)
+
+    region = result["sRGB colour space"]["Whole image"]
+    assert set(region) == {"Image"}
+    assert region["Image"]["Colour Average"]["R"].strip() == "102.0  (±51.0)"
+    assert "ΔE" not in str(region)
+
+
+def test_analysis_requires_a_before_image():
+    with pytest.raises(ValueError):
+        image_analysis([], [_red_image(0.5)], analysis_options())
 

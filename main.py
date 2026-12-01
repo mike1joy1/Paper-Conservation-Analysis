@@ -1,4 +1,4 @@
-"""Desktop app for paper conservation analysis.
+﻿"""Desktop app for paper conservation analysis.
 
 The workflow is intentionally simple: the images are assumed to have been aligned
 and cropped before they reach this application, and the app focuses on the
@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
 from paperdiff.image_state import analysis_options, image_data_colour, mask_to_colour_image
 from paperdiff.loading import load_image
 from paperdiff.stats import verdict_for_region
-from paperdiff.workflow import describe_region_change, image_analysis_b1_b2_a
+from paperdiff.workflow import describe_region_change, image_analysis
 
 
 CANCEL_BUTTON_STYLE = (
@@ -178,16 +178,18 @@ class AnalysisThread(QThread):
 
     progress = Signal(int, int, str)
 
-    def __init__(self, images, options, parent=None, mode="two_before"):
+    def __init__(self, before_images, after_images, options, parent=None):
         """Snapshot analysis options and initialise worker progress and results."""
         super().__init__(parent)
-        self.images = images
-        self.mode = mode
+        self.before_images = list(before_images)
+        self.after_images = list(after_images)
+        images = self.before_images + self.after_images
+        self.images = dict(enumerate(images))
         self.options = copy(options)
         self.result = None
         self.error = None
         self.cancel_requested = Event()
-        self.use_intersection = mode != "single" and self.options.use_masks and self.options.intersection_mask
+        self.use_intersection = len(images) > 1 and self.options.use_masks and self.options.intersection_mask
         colour_tasks = 1 + (len(images) * (1 + int(self.options.use_masks)) if self.options.mean_comparison else 0)
         self.total_tasks = (
             2 + int(self.options.show_image_data) + int(self.use_intersection)
@@ -211,13 +213,13 @@ class AnalysisThread(QThread):
         try:
             self._check_cancelled()
             if self.use_intersection:
-                self._start_task("Calculating combined masks")
+                self._start_task("Calculating combined mask")
                 self.options.int_paper_mask, self.options.int_ink_mask = _intersection_masks(
                     self.images, check_cancelled=self._check_cancelled
                 )
-            self.result = image_analysis_b1_b2_a(
-                self.images["B1"], self.images.get("B2"), self.images.get("A"), self.options,
-                progress=self._start_task, check_cancelled=self._check_cancelled, mode=self.mode
+            self.result = image_analysis(
+                self.before_images, self.after_images, self.options,
+                progress=self._start_task, check_cancelled=self._check_cancelled
             )
             self._check_cancelled()
         except AnalysisCancelled:
@@ -503,6 +505,12 @@ class CardGridArea(QScrollArea):
         """Return the cards in grid order."""
         return list(self._cards)
 
+    def set_order(self, cards):
+        """Arrange the existing cards in the given order."""
+        if list(cards) != self._cards:
+            self._cards = list(cards)
+            self._reflow()
+
     def move_card(self, card, step):
         """Move a card one place earlier (-1) or later (+1); return whether it moved."""
         index = self._cards.index(card)
@@ -749,12 +757,9 @@ class MainWindow(QMainWindow):
 
         # The scientific workflow assumes the images are already aligned and cropped
         # before they are opened in this app.
-        self.images = {key: image_data_colour(key) for key in ["B1", "B2", "A"]}
-        self.selected_image_paths = {key: "" for key in ["B1", "B2", "A"]}
-        self.image_mode = "two_before"
-        self.mask_reference_colours = {key: self.images[key].reference_colours for key in ["B1", "B2", "A"]}
+        self.images = {}  # {image_id: image_data_colour} for the loaded images only
         self.analysis_options = analysis_options()
-        self.current_alignment_view = "B1"
+        self.current_alignment_view = None
         self.alignment_display_mode = "original"
         self.mask_overlay_colour = QColor("blue")
         self.mask_mode = "luminance"
@@ -770,18 +775,9 @@ class MainWindow(QMainWindow):
         # New dynamic image selection model
         self.loaded_images = {}  # {image_id: {"path": str, "pixmap": QPixmap, "is_before": bool, "is_after": bool}}
         self.load_image_cards = {}  # {image_id: ImageCardWidget}
-        self.slot_cards = {}  # {"B1"/"B2"/"A": image_id} for images currently loaded
-        self._pending_plan = ("one_each", {})
-        self._pending_new = {}
-        self.mask_image_cards = {}  # {image_id: MaskImageCardWidget}
+        self._pending_ids = []
+        self.mask_image_cards = {}  # {image_id: mask card widget}
         self.next_image_id = 0  # Counter for generating unique IDs
-        
-        # Keep image_key_labels for backward compatibility with mask tab and other UI elements
-        self.image_key_labels = {
-            "B1": "Before Image 1",
-            "B2": "Before Image 2",
-            "A": "After Image",
-        }
 
         self.tab_widget = QTabWidget()
         original_tab_bar = self.tab_widget.tabBar()
@@ -855,42 +851,28 @@ class MainWindow(QMainWindow):
             return "analysis is in progress"
 
         # Check for alignment and card widgets (old system compatibility)
-        for key in ("B2", "A"):
-            if hasattr(self, 'alignment_buttons') and key not in self._active_image_keys():
-                if key in self.alignment_buttons and widget is self.alignment_buttons[key]:
-                    return ("only one image is selected" if self.image_mode == "single"
-                            else "only one before and one after image are selected")
-                if key in self.load_image_cards and (widget is self.load_image_cards[key] or self.load_image_cards[key].isAncestorOf(widget)):
-                    return ("only one image is selected" if self.image_mode == "single"
-                            else "only one before and one after image are selected")
-                if key in self.mask_image_cards and (widget is self.mask_image_cards[key] or self.mask_image_cards[key].isAncestorOf(widget)):
-                    return ("only one image is selected" if self.image_mode == "single"
-                            else "only one before and one after image are selected")
-
         for tab in self._base_tab_tooltips:
             if tab.isAncestorOf(widget) and not self.tab_widget.isTabEnabled(self.tab_widget.indexOf(tab)):
                 return self._disabled_tab_reason(tab)
 
         if hasattr(self, 'load_images_button') and widget is self.load_images_button:
-            if self.image_mode == "single":
-                return "select an image first"
-            return "select all three images first" if self.image_mode != "one_each" else "select both images first"
+            return "select at least one image first"
         
         if hasattr(self, 'alignment_checkbox') and widget is self.alignment_checkbox:
-            if self.image_mode == "single":
+            if len(self._active_image_keys()) < 2:
                 return "comparison requires at least two images"
             return "images must have the same resolution"
         
         if hasattr(self, 'intersection_mask_checkbox') and widget is self.intersection_mask_checkbox:
-            if self.image_mode == "single":
+            if len(self._active_image_keys()) < 2:
                 return "comparison requires at least two images"
-            if self.image_mode != "single" and not self._images_have_identical_resolution():
+            if not self._images_have_identical_resolution():
                 return "images must have the same resolution"
             return "enable Use masks in Analysis first"
         
         if hasattr(self, 'per_pixel_comparison_checkbox') and widget is self.per_pixel_comparison_checkbox:
-            if self.image_mode == "single":
-                return "comparison requires at least two images"
+            if not self._after_ids():
+                return "comparison requires at least one after image"
             return "enable Combined mask or turn off Use masks"
         
         if (self.mask_tab.isAncestorOf(widget) or (hasattr(self, 'use_masks_checkbox') and widget is self.use_masks_checkbox)) and hasattr(self, 'use_mask_checkbox') and not self.use_mask_checkbox.isChecked():
@@ -969,14 +951,9 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "mask_original_labels"):
             for label in self.mask_original_labels.values():
-                label.setMinimumSize(80, 60)
-                label.setFixedHeight(thumb_height)
                 if not label._base_pixmap.isNull():
                     label._apply_fit_zoom()
                     label._refresh_zoomed_pixmap()
-            for label in self.mask_preview_labels.values():
-                label.setMinimumSize(80, 60)
-                label.setFixedHeight(thumb_height)
 
     def _preview_from_array(self, label: QLabel, image):
         """Convert an image array into a Qt pixmap for display in the app."""
@@ -1123,152 +1100,53 @@ class MainWindow(QMainWindow):
 
     def _ensure_image_loaded_for_key(self, key: str):
         """Check that the image was explicitly loaded for analysis."""
-        return self.images[key].pixels.get("rgb") is not None
+        image_data = self.images.get(key)
+        return image_data is not None and image_data.pixels.get("rgb") is not None
+
+    def _flagged_ids(self, flag: str, other: str):
+        """Return the loaded image ids with `flag` set (and `other` clear), in grid order."""
+        return [
+            image_id for image_id in self._ordered_ids(self.images)
+            if self.loaded_images.get(image_id, {}).get(flag) and not self.loaded_images[image_id].get(other)
+        ]
+
+    def _before_ids(self):
+        """Return the loaded before images in load-tab order."""
+        return [
+            image_id for image_id in self._ordered_ids(self.images)
+            if self.loaded_images.get(image_id, {}).get("is_before")
+        ]
+
+    def _after_ids(self):
+        """Return the loaded after images in load-tab order."""
+        return self._flagged_ids("is_after", "is_before")
 
     def _active_image_keys(self):
-        """Return the image slots required by the selected configuration."""
-        if self.image_mode == "single":
-            return ("B1",)
-        return ("B1", "A") if self.image_mode == "one_each" else ("B1", "B2", "A")
+        """Return every loaded image: all before images, then all after images."""
+        return self._before_ids() + self._after_ids()
 
-    def _set_image_mode(self, mode):
-        """Update image mode and related internal state.
-        
-        Note: In the new system, image mode is determined automatically based on
-        how many before/after images the user selects during loading.
-        """
-        if mode == self.image_mode:
-            return
-        self.image_mode = mode
-        
-        # Update the analysis settings text based on mode
-        if hasattr(self, 'analysis_settings_group'):
-            self.analysis_settings_group.setTitle("Analysis settings" if mode == "single" else "Comparison settings")
-        
+    def _image_label(self, key):
+        """Describe an image as, for example, "Before 2 (name.png)"."""
+        image_data = self.images.get(key)
+        name = Path(image_data.file_path).name if image_data is not None else str(key)
+        for kind, ids in (("Before", self._before_ids()), ("After", self._after_ids())):
+            if key in ids:
+                return f"{kind} {ids.index(key) + 1} ({name})"
+        return name
+
+    def _apply_image_mode_ui(self):
+        """Update the analysis text and options after the set of loaded images has changed."""
+        comparison = bool(self._after_ids())
+        if hasattr(self, "analysis_settings_group"):
+            self.analysis_settings_group.setTitle("Comparison settings" if comparison else "Analysis settings")
         for widget, single_text, comparison_text in (
             (self.rgb_comparison_checkbox, "sRGB analysis", "sRGB comparison"),
             (self.lab_comparison_checkbox, "CEILAB analysis", "CEILAB comparison"),
             (self.mean_comparison_checkbox, "Mean colour statistics", "Mean comparison"),
         ):
-            if hasattr(self, widget.objectName() if hasattr(widget, 'objectName') else ''):
-                widget.setText(single_text if mode == "single" else comparison_text)
-        
-        if mode == "single" and hasattr(self, 'alignment_checkbox'):
-            self.alignment_checkbox.setChecked(False)
-            self.alignment_checkbox.setEnabled(False)
-        
+            widget.setText(comparison_text if comparison else single_text)
+        self._update_alignment_mode_availability()
         self._refresh_disabled_tooltips()
-        self._refresh_analysis_options_state()
-        self.current_alignment_view = "B1"
-        self._update_alignment_buttons()
-        self.load_images_button.setEnabled(all(self.selected_image_paths[key] for key in self._active_image_keys()))
-        self.load_status_label.setText("Image configuration changed. Select the required images and click Load images.")
-        self.load_progress_bar.setValue(0)
-        self.analyze_button.setEnabled(False)
-        self.analysis_progress_bar.setValue(0)
-        self.analysis_progress_label.setText("Load the selected images before analysis.")
-        self.report.clear()
-        for tab in (self.mask_tab, self.check_alignment_tab, self.analysis_options_tab, self.image_results_tab):
-            self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), False)
-        self._refresh_disabled_tooltips()
-
-    def _open_image_for_key(self, key: str):
-        """Select and preview an image without loading its analysis arrays."""
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            f"Select {self.image_key_labels[key]}",
-            "",
-            "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp)",
-        )
-        if not path:
-            return
-
-        try:
-            with Image.open(path) as image:
-                image.thumbnail((800, 600))
-                rgb = image.convert("RGB")
-                data = rgb.tobytes()
-                qimage = QImage(data, rgb.width, rgb.height, rgb.width * 3, QImage.Format.Format_RGB888).copy()
-                pixmap = QPixmap.fromImage(qimage)
-        except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, "Image preview failed", f"Unable to preview {self.image_key_labels[key]}:\n{exc}")
-            return
-
-        self.selected_image_paths[key] = path
-        label = self.load_preview_labels[key]
-        label.setPixmap(pixmap.scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        self.path_labels[key].setText(path)
-        self.image_details_labels[key].setText(self._image_file_details(path))
-        self.load_images_button.setEnabled(all(self.selected_image_paths[k] for k in self._active_image_keys()))
-        self.load_status_label.setText("Selection changed. Select the required images and click Load images.")
-        self.load_progress_bar.setValue(0)
-        self.analyze_button.setEnabled(False)
-        self.analysis_progress_bar.setValue(0)
-        self.analysis_progress_label.setText("Load the selected images before analysis.")
-        for tab in (self.mask_tab, self.check_alignment_tab, self.analysis_options_tab, self.image_results_tab):
-            self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), False)
-        self._refresh_disabled_tooltips()
-
-    def _reset_loaded_data(self):
-        """Clear loaded images, masks, previews, and results while retaining image selections."""
-        self.images = {key: image_data_colour(key) for key in self.selected_image_paths}
-        self.analysis_options.int_paper_mask = None
-        self.analysis_options.int_ink_mask = None
-        for key, image in self.images.items():
-            image.reference_colours = self.mask_reference_colours[key]
-            active = key in self._active_image_keys()
-            self.mask_original_labels[key].clear()
-            self.mask_original_labels[key].setText(
-                f"Original {self.alignment_buttons[key].text()}" if active else "No image"
-            )
-            self.mask_preview_labels[key].clear()
-            self.mask_preview_labels[key].setText(
-                f"Mask {self.alignment_buttons[key].text()}" if active else "No image"
-            )
-            self.mask_export_paths[key] = ""
-            self.mask_export_path_fields[key].clear()
-        self.alignment_preview.clear()
-        self.alignment_preview.setText(f"{self.image_key_labels[self.current_alignment_view]} not loaded")
-        self.report.clear()
-        self.status_label.setText("Load the selected images for analysis.")
-        self.analyze_button.setEnabled(False)
-        self.analysis_progress_bar.setValue(0)
-        self.analysis_progress_label.setText("Load the selected images before analysis.")
-
-    def _map_slots(self, before_ids, after_ids):
-        """Map ordered before/after image ids to the fixed B1/B2/A slots; return (mode, slots) or None if unsupported."""
-        nb, na = len(before_ids), len(after_ids)
-        if nb > 2 or na > 2 or (nb == 2 and na == 2):
-            return None
-        slots = {}
-        if nb == 2:
-            mode = "two_before"
-            slots["B1"], slots["B2"] = before_ids
-            if na:
-                slots["A"] = after_ids[0]
-        elif na == 2:
-            mode = "two_after"
-            if nb:
-                slots["B1"] = before_ids[0]
-            slots["B2"], slots["A"] = after_ids
-        else:
-            mode = "one_each"
-            if nb:
-                slots["B1"] = before_ids[0]
-            if na:
-                slots["A"] = after_ids[0]
-        return mode, slots
-
-    def _clear_slot(self, key):
-        """Discard the loaded data for one fixed slot."""
-        self.images[key] = image_data_colour(key)
-        self.images[key].reference_colours = self.mask_reference_colours[key]
-        self.mask_original_labels[key].clear()
-        self.mask_original_labels[key].setText("No image")
-        self.mask_preview_labels[key].clear()
-        self.mask_preview_labels[key].setText("No image")
-        self.mask_export_paths[key] = ""
-        self.mask_export_path_fields[key].clear()
 
     def _invalidate_analysis(self):
         """Disable everything downstream of image loading until a complete set is loaded."""
@@ -1281,67 +1159,41 @@ class MainWindow(QMainWindow):
 
     def _refresh_card_loaded_state(self):
         """Show the green border on cards whose images are currently loaded."""
-        loaded_ids = set(self.slot_cards.values())
         for image_id, card in self.load_image_cards.items():
-            card.set_loaded(image_id in loaded_ids)
+            card.set_loaded(image_id in self.images)
 
     def _ordered_ids(self, image_ids):
         """Return the given image ids in the order their cards appear in the grid."""
         wanted = set(image_ids)
         return [card.image_id for card in self.image_cards_area.cards() if card.image_id in wanted]
 
-    def _reslot(self, mode, new_slots, new_items=None):
-        """Re-assign already loaded images to B1/B2/A without reloading them.
-
-        `new_items` maps image ids to (image_data, pixmap, export_path) for images that were just loaded.
-        """
-        items = {}
-        for slot, image_id in self.slot_cards.items():
-            items[image_id] = (
-                self.images[slot],
-                self.mask_original_labels[slot]._base_pixmap,
-                self.mask_export_paths[slot],
-            )
-        items.update(new_items or {})
-
-        for slot in ("B1", "B2", "A"):
-            if slot not in new_slots:
-                self._clear_slot(slot)
-                continue
-            image_data, pixmap, export_path = items[new_slots[slot]]
-            image_data.key = slot
-            self.images[slot] = image_data
-            self.mask_reference_colours[slot] = image_data.reference_colours
-            self.selected_image_paths[slot] = image_data.file_path
-            self.mask_original_labels[slot].setPixmap(pixmap, preserve_zoom=True)
-            self.mask_export_paths[slot] = export_path
-            self.mask_export_path_fields[slot].setText(export_path)
-            preview = self.mask_preview_labels[slot]
-            if image_data.masks.get("ink") is not None and image_data.masks.get("paper") is not None:
-                self._display_mask_preview(
-                    preview,
-                    paper_mask=image_data.masks.get("paper"),
-                    ink_mask=image_data.masks.get("ink"),
-                    border_mask=image_data.mask_border,
-                )
-            else:
-                preview.clear()
-                preview.setText(f"Mask {slot}")
-        self.image_mode = mode
-        self.slot_cards = dict(new_slots)
+    def _discard_image(self, image_id):
+        """Drop one loaded image and its mask card; the other images keep their data."""
+        self.images.pop(image_id, None)
+        self._remove_mask_card(image_id)
 
     def _publish_loaded_state(self):
-        """Enable analysis and the downstream tabs when a complete set is loaded, otherwise lock them."""
+        """Refresh every tab from the loaded images; the downstream tabs unlock once a before image is loaded."""
+        for image_id in list(self.images):
+            data = self.loaded_images.get(image_id)
+            if data is None or not (data["is_before"] or data["is_after"]):
+                self._discard_image(image_id)
         self._refresh_card_loaded_state()
         self._update_load_tab_state()
+        if self._loading_thread is not None:
+            return
+        self._update_reference_colour_buttons()
+        self._sync_mask_cards()
+        self._rebuild_alignment_buttons()
         self.report.clear()
         self.analysis_progress_bar.setValue(0)
         for tab in (self.image_results_tab,):
             self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), False)
         if not self._images_ready():
             self._invalidate_analysis()
+            self._display_alignment_image()
             return
-        self._update_reference_colour_buttons()
+        self._apply_image_mode_ui()
         self._update_mask_file_controls()
         self._update_alignment_mode_availability()
         self._display_alignment_image()
@@ -1352,107 +1204,75 @@ class MainWindow(QMainWindow):
             self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), True)
 
     def _unload_card(self, image_id):
-        """Drop a loaded image (for example when it is removed or reclassified); the others keep their data."""
-        if image_id not in self.slot_cards.values():
-            return
-        remaining = self._ordered_ids(i for i in self.slot_cards.values() if i != image_id)
-        before_ids = [i for i in remaining if self.loaded_images[i]["is_before"]]
-        after_ids = [i for i in remaining if self.loaded_images[i]["is_after"]]
-        mode, slots = self._map_slots(before_ids, after_ids)
-        self._reslot(mode, slots)
-        self._publish_loaded_state()
+        """Unload an image (for example when it is removed or unticked); the others keep their data."""
+        if image_id in self.images:
+            self._discard_image(image_id)
+            self._publish_loaded_state()
 
     def _on_card_move_requested(self, image_id, step):
         """Move a card left or right in the grid and re-order the loaded images to match, without reloading."""
         if self._loading_thread is not None or not self.image_cards_area.move_card(self.load_image_cards[image_id], step):
             return
-        self._update_load_tab_state()
-        if not self.slot_cards:
-            return
-        loaded = self._ordered_ids(self.slot_cards.values())
-        before_ids = [i for i in loaded if self.loaded_images[i]["is_before"]]
-        after_ids = [i for i in loaded if self.loaded_images[i]["is_after"]]
-        mode, slots = self._map_slots(before_ids, after_ids)
-        if slots != self.slot_cards:
-            self._reslot(mode, slots)
-            self._publish_loaded_state()
+        self._publish_loaded_state()
 
     def _on_card_load_requested(self, image_id):
-        """Load one image into its slot, keeping any other images that are already loaded."""
-        if self._loading_thread is not None or image_id in self.slot_cards.values():
+        """Load one image, keeping any other images that are already loaded."""
+        if self._loading_thread is not None or image_id in self.images:
             return
-        order = self._ordered_ids([*self.slot_cards.values(), image_id])
-        before_ids = [i for i in order if self.loaded_images[i]["is_before"]]
-        after_ids = [i for i in order if self.loaded_images[i]["is_after"]]
-        mapping = self._map_slots(before_ids, after_ids)
-        if mapping is None:
-            QMessageBox.warning(
-                self,
-                "Unsupported combination",
-                "Loading this image would exceed the supported combinations:\n"
-                "- 1 before, 1 after\n- 2 before, 1 after\n- 1 before, 2 after\n\n"
-                "Remove a loaded image (untick it or click X) first.",
-            )
-            return
-        self._start_loading(mapping[0], mapping[1], f"Loading {Path(self.loaded_images[image_id]['path']).name}...")
+        self._start_loading([image_id], f"Loading {Path(self.loaded_images[image_id]['path']).name}...")
 
     def _load_selected_images(self):
-        """Start loading all ticked before/after images, replacing anything already loaded."""
+        """Start loading every ticked before/after image that is not already loaded."""
         if self._loading_thread is not None:
             return
 
         ordered = self._ordered_ids(self.loaded_images)
-        before_ids = [i for i in ordered if self.loaded_images[i]["is_before"]]
-        after_ids = [i for i in ordered if self.loaded_images[i]["is_after"]]
-        if not before_ids or not after_ids:
-            QMessageBox.warning(
-                self, "Invalid selection", "Select at least one before image and one after image before loading."
-            )
+        selected = [i for i in ordered if self.loaded_images[i]["is_before"] or self.loaded_images[i]["is_after"]]
+        if not any(self.loaded_images[i]["is_before"] for i in selected):
+            QMessageBox.warning(self, "Invalid selection", "Select at least one before image before loading.")
             return
-        mapping = self._map_slots(before_ids, after_ids)
-        if mapping is None:
-            QMessageBox.warning(
-                self,
-                "Unsupported combination",
-                f"The combination of {len(before_ids)} before and {len(after_ids)} after images is not supported.\n\n"
-                "Supported combinations:\n- 1 before, 1 after\n- 2 before, 1 after\n- 1 before, 2 after",
-            )
+        pending = [i for i in selected if i not in self.images]
+        if not pending:
+            self.load_status_label.setText("All selected images are already loaded.")
             return
-        for key in ("B1", "B2", "A"):
-            self._clear_slot(key)
-        self.slot_cards = {}
-        self._invalidate_analysis()
-        self._refresh_card_loaded_state()
-        self._start_loading(mapping[0], mapping[1], "Loading images...")
+        self._start_loading(pending, "Loading images...")
 
-    def _start_loading(self, mode, slots, status_text):
-        """Load every image in `slots` that is not already loaded; the rest are re-slotted when loading finishes."""
-        self._pending_plan = (mode, dict(slots))
-        loaded_ids = set(self.slot_cards.values())
-        self._pending_new = {key: image_id for key, image_id in slots.items() if image_id not in loaded_ids}
-        paths = {key: self.loaded_images[image_id]["path"] for key, image_id in self._pending_new.items()}
+    def _start_loading(self, image_ids, status_text):
+        """Load the given images on a worker thread; they are published when loading finishes."""
+        self._pending_ids = list(image_ids)
+        paths = {image_id: self.loaded_images[image_id]["path"] for image_id in self._pending_ids}
 
         for index in range(1, self.tab_widget.count()):
             self.tab_widget.setTabEnabled(index, False)
         self.upload_button.setEnabled(False)
+        self.remove_unselected_button.setEnabled(False)
+        self.remove_unloaded_button.setEnabled(False)
         self.load_images_button.setEnabled(False)
         for card in self.load_image_cards.values():
             card.load_button.setEnabled(False)
             card.left_button.setEnabled(False)
             card.right_button.setEnabled(False)
+            card.before_checkbox.setEnabled(False)
+            card.after_checkbox.setEnabled(False)
+            card.remove_button.setEnabled(False)
         self.cancel_load_button.setEnabled(True)
         self.cancel_load_button.setText("Cancel loading")
         self.cancel_load_button.show()
         self.load_progress_bar.setValue(0)
         self.load_status_label.setText(status_text)
 
-        default_colours = image_data_colour("B1").reference_colours
+        default_colours = image_data_colour("default").reference_colours
         reference_colours = {key: dict(default_colours) for key in paths}
         self._loading_thread = ImageLoadingThread(paths, reference_colours, self)
         self._loading_thread.progress.connect(self._load_progress)
         self._loading_thread.finished.connect(self._load_finished)
         self._loading_thread.start()
         self._refresh_disabled_tooltips()
+
+    def _file_name_for(self, image_id):
+        """Return the file name of an uploaded image for status messages."""
+        data = self.loaded_images.get(image_id)
+        return Path(data["path"]).name if data else str(image_id)
 
 
     def cancel_loading(self):
@@ -1473,10 +1293,10 @@ class MainWindow(QMainWindow):
             return
         self.load_progress_bar.setValue(((2 * current - 1) * 100 + total) // (2 * total))
         suffix = " (closing when finished)" if self._close_after_loading else ""
-        self.load_status_label.setText(f"Task {current}/{total}: {description} - {key}{suffix}")
+        self.load_status_label.setText(f"{description} ({current}/{total}).{suffix}")
 
     def _load_finished(self):
-        """Publish a successful image set or restore controls after cancellation or failure."""
+        """Publish successfully loaded images or restore controls after cancellation or failure."""
         thread = self._loading_thread
         self._loading_thread = None
         self.upload_button.setEnabled(True)
@@ -1485,8 +1305,9 @@ class MainWindow(QMainWindow):
         try:
             if thread.error is not None:
                 self.load_status_label.setText("Loading failed. Check the selected files and try again.")
-                image_key = thread.current_key
-                QMessageBox.critical(self, "Image loading failed", f"Unable to load {image_key}:\n{thread.error}")
+                QMessageBox.critical(
+                    self, "Image loading failed", f"Unable to load {self._file_name_for(thread.current_key)}:\n{thread.error}"
+                )
                 self._restore_if_ready()
                 return
             if thread.cancel_requested.is_set():
@@ -1494,24 +1315,24 @@ class MainWindow(QMainWindow):
                 self._restore_if_ready()
                 return
 
-            mode, slots = self._pending_plan
-            new_items = {}
-            for key, image_id in self._pending_new.items():
-                image_data = thread.images[key]
+            for image_id in self._pending_ids:
+                data = self.loaded_images.get(image_id)
+                image_data = thread.images.get(image_id)
+                if image_data is None or data is None or not (data["is_before"] or data["is_after"]):
+                    continue
                 image_path = Path(image_data.file_path)
-                new_items[image_id] = (
-                    image_data,
-                    QPixmap.fromImage(thread.previews[key]),
+                self.images[image_id] = image_data
+                self._add_mask_card(
+                    image_id,
+                    QPixmap.fromImage(thread.previews[image_id]),
                     str(image_path.with_name(f"{image_path.stem}_mask.png")),
                 )
-            self._reslot(mode, slots, new_items)
             self.load_progress_bar.setValue(100)
             self._publish_loaded_state()
             if not self._images_ready():
-                self.load_status_label.setText("Image loaded. Load the remaining before/after images to continue.")
+                self.load_status_label.setText("Image loaded. Load at least one before image to continue.")
                 return
-            count = len(self._active_image_keys())
-            self.load_status_label.setText(f"Images loaded ({count}/{count}).")
+            self.load_status_label.setText(f"Images loaded ({len(self.images)}/{len(self.images)}).")
         finally:
             self._refresh_disabled_tooltips()
             thread.deleteLater()
@@ -1519,19 +1340,12 @@ class MainWindow(QMainWindow):
                 self.close()
 
     def _images_ready(self):
-        """Return whether every slot needed by the current mode holds a loaded image."""
-        return all(self._ensure_image_loaded_for_key(key) for key in self._active_image_keys())
+        """Return whether at least one before image is loaded."""
+        return any(self._ensure_image_loaded_for_key(key) for key in self._before_ids())
 
     def _restore_if_ready(self):
-        """Re-enable downstream tabs after a failed or cancelled load if the previous set is still complete."""
-        if self.slot_cards and self._images_ready():
-            self.analyze_button.setEnabled(True)
-            for tab in (self.mask_tab, self.check_alignment_tab, self.analysis_options_tab):
-                self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), True)
-            self._refresh_disabled_tooltips()
-            thread.deleteLater()
-            if self._close_after_loading:
-                self.close()
+        """Re-enable downstream tabs after a failed or cancelled load if a before image is still loaded."""
+        self._publish_loaded_state()
 
     def _split_tab(self, page):
         """Lay out a tab as a fixed 250 px settings column on the left and content on the right."""
@@ -1551,6 +1365,7 @@ class MainWindow(QMainWindow):
         content_layout.setContentsMargins(10, 10, 10, 10)
         columns.addWidget(settings)
         columns.addWidget(content_frame, 1)
+        self._tint_content_frame(content_layout)
         return settings_layout, content_layout
 
     def _button_row(self, *buttons):
@@ -1587,16 +1402,23 @@ class MainWindow(QMainWindow):
         layout, content = self._split_tab(page)
 
         # Left panel controls
+        file_group, file_layout = self._make_settings_group("Image settings")
         self.upload_button = QPushButton("Upload images")
         self.upload_button.setToolTip("Select one or more images to add them to the workspace.")
         self.upload_button.clicked.connect(self._on_upload_images_clicked)
-        layout.addWidget(self.upload_button)
+        file_layout.addWidget(self.upload_button)
 
-        self.remove_unselected_button = QPushButton("Remove unselected")
+        self.remove_unselected_button = QPushButton("Clear unselected")
         self.remove_unselected_button.setToolTip("Remove all images that are not marked as before or after.")
         self.remove_unselected_button.setEnabled(False)
         self.remove_unselected_button.clicked.connect(self._remove_unselected_images)
-        layout.addWidget(self.remove_unselected_button)
+        self.remove_unloaded_button = QPushButton("Clear unloaded")
+        self.remove_unloaded_button.setToolTip("Remove all images that have not been loaded.")
+        self.remove_unloaded_button.setEnabled(False)
+        self.remove_unloaded_button.clicked.connect(self._remove_unloaded_images)
+        self._add_options_heading(file_layout, "Remove images")
+        file_layout.addLayout(self._button_row(self.remove_unselected_button, self.remove_unloaded_button))
+        layout.addWidget(file_group)
         layout.addSpacing(10)
         
         self.load_images_button = QPushButton("Load selected")
@@ -1626,16 +1448,9 @@ class MainWindow(QMainWindow):
 
         # Right panel: scrollable area with wrapping image cards
         self.image_cards_area = CardGridArea()
+        content.setContentsMargins(0, 0, 0, 0)
         content.addWidget(self.image_cards_area)
 
-        # The shared tab frame is the only border; tint its background slightly away from the window colour.
-        frame = content.parentWidget()
-        window_colour = self.palette().window().color()
-        tint = window_colour.darker(106) if window_colour.lightness() > 128 else window_colour.lighter(120)
-        frame.setStyleSheet(
-            f"#tabViewport {{ background: {tint.name()}; border: 1px solid palette(mid); border-radius: 6px; }}"
-        )
-        content.setContentsMargins(0, 0, 0, 0)
 
         # Selection and loaded counts sit at the bottom of the settings column
         self.selected_count_label = QLabel("Selected - Before: 0 | After: 0")
@@ -1721,14 +1536,19 @@ class MainWindow(QMainWindow):
         """Update the before flag for an image."""
         if image_id in self.loaded_images:
             self.loaded_images[image_id]["is_before"] = checked
-            self._unload_card(image_id)
-            self._update_load_tab_state()
-    
+            self._on_classification_changed(image_id)
+
     def _on_image_after_toggled(self, image_id: str, checked: bool):
         """Update the after flag for an image."""
         if image_id in self.loaded_images:
             self.loaded_images[image_id]["is_after"] = checked
-            self._unload_card(image_id)
+            self._on_classification_changed(image_id)
+
+    def _on_classification_changed(self, image_id: str):
+        """Re-number a loaded image under its new classification, or unload it when it is neither before nor after."""
+        if image_id in self.images:
+            self._publish_loaded_state()
+        else:
             self._update_load_tab_state()
     
     def _remove_unselected_images(self):
@@ -1737,6 +1557,14 @@ class MainWindow(QMainWindow):
             return
         for image_id, data in list(self.loaded_images.items()):
             if not data["is_before"] and not data["is_after"]:
+                self._on_image_card_removed(image_id)
+
+    def _remove_unloaded_images(self):
+        """Remove every image card whose image has not been loaded."""
+        if self._loading_thread is not None:
+            return
+        for image_id in list(self.loaded_images):
+            if image_id not in self.images:
                 self._on_image_card_removed(image_id)
 
     def _update_load_tab_state(self):
@@ -1748,15 +1576,19 @@ class MainWindow(QMainWindow):
         idle = self._loading_thread is None
         self.remove_unselected_button.setEnabled(
             idle and any(not d["is_before"] and not d["is_after"] for d in self.loaded_images.values())
-        )        
-        # Enable load button if we have at least one before and one after
-        can_load = before_count > 0 and after_count > 0
+        )
+        self.remove_unloaded_button.setEnabled(idle and any(i not in self.images for i in self.loaded_images))
+        # Loading needs at least one selected image
+        can_load = before_count + after_count > 0
         self.load_images_button.setEnabled(can_load and idle)
-        loaded_ids = set(self.slot_cards.values())
+        loaded_ids = set(self.images)
         for image_id, card in self.load_image_cards.items():
             data = self.loaded_images[image_id]
             card.load_button.setEnabled(idle and (data["is_before"] or data["is_after"]) and image_id not in loaded_ids)
             card.load_button.setText("Loaded" if image_id in loaded_ids else "Load")
+            card.before_checkbox.setEnabled(idle)
+            card.after_checkbox.setEnabled(idle)
+            card.remove_button.setEnabled(idle)
         ordered_cards = self.image_cards_area.cards()
         for index, card in enumerate(ordered_cards):
             card.left_button.setEnabled(idle and index > 0)
@@ -1774,16 +1606,20 @@ class MainWindow(QMainWindow):
     def _display_alignment_image(self):
         """Show the selected image in the alignment check area."""
         key = self.current_alignment_view
-        image_data = self.images[key]
-        image = image_data.get_pixels("rgb") if image_data.pixels.get("rgb") is not None else None
+        image_data = self.images.get(key)
+        image = image_data.get_pixels("rgb") if image_data is not None and image_data.pixels.get("rgb") is not None else None
         if image is None:
-            self.alignment_preview.setText(f"{self.image_key_labels[key]} not loaded")
-            self.alignment_preview.setPixmap(QPixmap())
+            self.alignment_preview.clear()
+            self.alignment_preview.setText("No image loaded")
             return
 
         mode = self.alignment_display_mode
         if mode == "original" or not self.use_mask_checkbox.isChecked():
-            self.alignment_preview.setPixmap(self.mask_original_labels[key]._base_pixmap, preserve_zoom=True)
+            original = self.mask_original_labels.get(key)
+            if original is not None:
+                self.alignment_preview.setPixmap(original._base_pixmap, preserve_zoom=True)
+            else:
+                self._preview_from_array(self.alignment_preview, image)
             return
 
         if self.alignment_checkbox.isChecked():
@@ -1835,7 +1671,9 @@ class MainWindow(QMainWindow):
     def _cycle_alignment_image(self):
         """Advance the alignment preview to the next image."""
         order = self._active_image_keys()
-        current_index = order.index(self.current_alignment_view)
+        if not order:
+            return
+        current_index = order.index(self.current_alignment_view) if self.current_alignment_view in order else -1
         self.current_alignment_view = order[(current_index + 1) % len(order)]
         self._update_alignment_buttons()
         self._display_alignment_image()
@@ -1859,11 +1697,29 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "alignment_checkbox"):
             return
 
-        available = self.image_mode != "single" and self._images_have_identical_resolution()
+        available = len(self._active_image_keys()) > 1 and self._images_have_identical_resolution()
         self.alignment_checkbox.setEnabled(available)
         if not available:
             self.alignment_checkbox.setChecked(False)
         self._refresh_analysis_options_state()
+
+    def _rebuild_alignment_buttons(self):
+        """Create one button per loaded image, labelled with its before/after number and filename."""
+        keys = self._active_image_keys()
+        for button in self.alignment_buttons.values():
+            self.alignment_button_row.removeWidget(button)
+            button.deleteLater()
+        self.alignment_buttons = {}
+        if self.current_alignment_view not in keys:
+            self.current_alignment_view = keys[0] if keys else None
+        for key in keys:
+            button = QPushButton(self._image_label(key))
+            button.setToolTip("Show this image in the alignment preview.")
+            button.setCheckable(True)
+            button.clicked.connect(lambda checked, value=key: self._set_alignment_view(value))
+            self.alignment_button_row.addWidget(button)
+            self.alignment_buttons[key] = button
+        self._update_alignment_buttons()
 
     def _update_alignment_buttons(self):
         """Mark the currently displayed image in the alignment selector."""
@@ -1903,9 +1759,8 @@ class MainWindow(QMainWindow):
             )
         )
 
-        view_group = QGroupBox("Mask display")
-        view_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        view_layout = QVBoxLayout(view_group)
+        view_group, view_layout = self._make_settings_group("Alignment settings")
+        self._add_options_heading(view_layout, "Image display")
         self.alignment_mode_group = QButtonGroup(page)
         self.original_radio = QRadioButton("Original")
         self.original_radio.setToolTip("Show the selected image without a mask overlay.")
@@ -1934,22 +1789,29 @@ class MainWindow(QMainWindow):
         self.overlay_button.clicked.connect(self._choose_mask_overlay_colour)
         self._update_overlay_button_style()
         self._update_alignment_mode_availability()
+        self._add_options_heading(view_layout, "Mask")
         view_layout.addWidget(self.alignment_checkbox)
         view_layout.addWidget(self.overlay_button)
         layout.addWidget(view_group)
 
-        button_row = QHBoxLayout()
-        button_row.setAlignment(Qt.AlignLeft)
         self.alignment_buttons = {}
-        for key in ["B1", "B2", "A"]:
-            button = QPushButton(key)
-            button.setToolTip(f"Show {self.image_key_labels[key]} in the alignment preview.")
-            button.setCheckable(True)
-            button.clicked.connect(lambda checked, value=key: self._set_alignment_view(value))
-            button_row.addWidget(button)
-            self.alignment_buttons[key] = button
+        self.alignment_button_row = QHBoxLayout()
+        self.alignment_button_row.setContentsMargins(0, 0, 0, 0)
+        self.alignment_button_row.setAlignment(Qt.AlignLeft)
+        button_container = QWidget()
+        button_container.setObjectName("alignmentButtonContainer")
+        button_container.setStyleSheet("#alignmentButtonContainer { background: transparent; }")
+        button_container.setLayout(self.alignment_button_row)
+        button_scroll = QScrollArea()
+        button_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        button_scroll.setWidget(button_container)
+        button_scroll.setWidgetResizable(True)
+        button_scroll.setFrameShape(QFrame.NoFrame)
+        button_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        button_scroll.viewport().setAutoFillBackground(False)
+        button_scroll.setFixedHeight(34)
 
-        self.alignment_preview = ClickableLabel("B1")
+        self.alignment_preview = ClickableLabel("No image loaded")
         self.alignment_preview.setAlignment(Qt.AlignCenter)
         self.alignment_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.alignment_preview.setMinimumSize(200, 120)
@@ -1961,10 +1823,10 @@ class MainWindow(QMainWindow):
         self.reset_alignment_zoom_button.clicked.connect(self._reset_alignment_zoom)
 
         selector_row = QHBoxLayout()
-        selector_row.setAlignment(Qt.AlignLeft)
-        selector_row.addLayout(button_row)
-        selector_row.addStretch(1)
+        selector_row.setContentsMargins(0, 0, 0, 0)
+        selector_row.addWidget(button_scroll, 1)
         selector_row.addWidget(self.reset_alignment_zoom_button)
+        content.setSpacing(4)
         content.addLayout(selector_row)
         content.addWidget(self.alignment_preview)
 
@@ -1975,7 +1837,7 @@ class MainWindow(QMainWindow):
 
     def _set_alignment_view(self, key: str):
         """Select an image for the alignment preview."""
-        if key not in self._active_image_keys():
+        if key not in self.images:
             return
         self.current_alignment_view = key
         self._update_alignment_buttons()
@@ -2016,12 +1878,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, "change_all_ink_button"):
             self.change_all_ink_button.setEnabled(reference_mode_enabled)
         if hasattr(self, "paper_colour_buttons"):
-            for key in ["B1", "B2", "A"]:
+            for key in self.paper_colour_buttons:
                 self.paper_colour_buttons[key].setEnabled(reference_mode_enabled)
                 self.ink_colour_buttons[key].setEnabled(reference_mode_enabled)
                 if reference_mode_enabled:
-                    self._apply_button_colour(self.paper_colour_buttons[key], self.mask_reference_colours[key]["paper"])
-                    self._apply_button_colour(self.ink_colour_buttons[key], self.mask_reference_colours[key]["ink"])
+                    self._apply_button_colour(self.paper_colour_buttons[key], self.images[key].reference_colours["paper"])
+                    self._apply_button_colour(self.ink_colour_buttons[key], self.images[key].reference_colours["ink"])
                 else:
                     self.paper_colour_buttons[key].setStyleSheet("background-color: #4d4d4d; color: #7a7a7a; border: 1px solid #666;")
                     self.ink_colour_buttons[key].setStyleSheet("background-color: #4d4d4d; color: #7a7a7a; border: 1px solid #666;")
@@ -2044,30 +1906,31 @@ class MainWindow(QMainWindow):
     def _set_mask_reference_colour(self, key: str, region: str):
         """Choose a paper or ink reference colour for one image."""
         image_data = self.images[key]
-        colour = QColorDialog.getColor(image_data.reference_colours[region], self, f"Select {region} colour for {self.image_key_labels[key]}")
+        colour = QColorDialog.getColor(image_data.reference_colours[region], self, f"Select {region} colour for {self._image_label(key)}")
         if not colour.isValid():
             return
 
         image_data.reference_colours[region] = colour
-        self.mask_reference_colours[key] = image_data.reference_colours
         self._update_reference_colour_buttons()
 
     def _change_all_reference_colours(self, region: str):
         """Choose one reference colour for the same region in all images."""
-        representative = self.images["B1"].reference_colours[region]
+        keys = self._active_image_keys()
+        if not keys:
+            return
+        representative = self.images[keys[0]].reference_colours[region]
         colour = QColorDialog.getColor(representative, self, f"Select all {region} colours")
         if not colour.isValid():
             return
 
-        for key in self._active_image_keys():
+        for key in keys:
             self.images[key].reference_colours[region] = colour
-            self.mask_reference_colours[key] = self.images[key].reference_colours
 
         self._update_reference_colour_buttons()
 
     def _update_reference_colour_buttons(self):
         """Refresh reference-colour button labels and swatches."""
-        for key in ["B1", "B2", "A"]:
+        for key in self.paper_colour_buttons:
             paper_colour = self.images[key].reference_colours["paper"]
             ink_colour = self.images[key].reference_colours["ink"]
             self._apply_button_colour(self.paper_colour_buttons[key], paper_colour)
@@ -2085,7 +1948,7 @@ class MainWindow(QMainWindow):
     def _generate_mask_for_key(self, key: str):
         """Create separate paper and ink masks and keep the red border out of both."""
         if not self._ensure_image_loaded_for_key(key):
-            QMessageBox.warning(self, "Missing image", f"Load {self.image_key_labels[key]} before generating a mask.")
+            QMessageBox.warning(self, "Missing image", f"Load {self._image_label(key)} before generating a mask.")
             return
 
         image_data = self.images[key]
@@ -2140,8 +2003,9 @@ class MainWindow(QMainWindow):
             button.setEnabled(False)
         self.cancel_mask_batch_button.setEnabled(True)
         self.cancel_mask_batch_button.show()
-        self.mask_progress_bar.setValue(0)
-        self.mask_progress_label.setText(f"{title}: 0/{len(keys)}")
+        if keys:
+            self.mask_progress_bar.setValue(50 // len(keys))
+            self.mask_progress_label.setText(f"{title} (1/{len(keys)}).")
         thread.start()
 
     def _cancel_mask_batch(self):
@@ -2157,8 +2021,10 @@ class MainWindow(QMainWindow):
         batch = self._mask_batch
         if batch is None:
             return
-        label = self.alignment_buttons[key].text()
-        image_data = self.images[key]
+        label = self._image_label(key) if key in self.images else key
+        image_data = self.images.get(key)
+        if image_data is None or key not in self.mask_preview_labels:
+            status = "missing" if status == "ok" else status
         if status == "ok":
             batch["imported"].append(label)
             if batch["action"] == "generate":
@@ -2182,8 +2048,9 @@ class MainWindow(QMainWindow):
         elif status == "error":
             batch["errors"].append(f"{label}: {detail}")
         batch["done"] = done
-        self.mask_progress_bar.setValue(done * 100 // total)
-        self.mask_progress_label.setText(f"{batch['title']}: {done}/{total}")
+        if done < total:
+            self.mask_progress_bar.setValue((2 * done + 1) * 50 // total)
+            self.mask_progress_label.setText(f"{batch['title']} ({done + 1}/{total}).")
 
     def _mask_batch_finished(self):
         """Restore the controls and report the outcome once the worker thread has stopped."""
@@ -2200,19 +2067,12 @@ class MainWindow(QMainWindow):
         total = batch["total"]
         cancelled = batch["done"] < total
         if cancelled:
-            self.mask_progress_label.setText(f"{batch['title']} cancelled ({batch['done']}/{total} done).")
+            self.mask_progress_label.setText(f"{batch['title']} cancelled ({batch['done']}/{total}).")
         else:
             self.mask_progress_bar.setValue(100)
             self.mask_progress_label.setText(f"{batch['title']} complete ({total}/{total}).")
-        if batch["action"] == "import":
-            details = [f"Imported: {', '.join(batch['imported']) if batch['imported'] else 'none'}."]
-            if batch["missing"]:
-                details.append(f"No mask found: {', '.join(batch['missing'])}.")
-            if batch["errors"]:
-                details.append("Import failed:\n" + "\n".join(batch["errors"]))
-                QMessageBox.warning(self, "Auto-import masks", "\n".join(details))
-            else:
-                QMessageBox.information(self, "Auto-import masks", "\n".join(details))
+        if batch["action"] == "import" and batch["errors"]:
+            QMessageBox.warning(self, "Auto-import masks", "Import failed:\n" + "\n".join(batch["errors"]))
         if self._close_after_mask_batch:
             self.close()
 
@@ -2228,7 +2088,7 @@ class MainWindow(QMainWindow):
 
         if key in self.mask_preview_labels:
             self.mask_preview_labels[key].clear()
-            self.mask_preview_labels[key].setText(f"Mask {self.alignment_buttons[key].text()}")
+            self.mask_preview_labels[key].setText("No mask")
 
         self._update_mask_file_controls()
         self._display_alignment_image()
@@ -2237,10 +2097,10 @@ class MainWindow(QMainWindow):
         """Prompt for a mask file and import it for the selected image."""
         image_data = self.images[key]
         if not self._ensure_image_loaded_for_key(key):
-            QMessageBox.warning(self, "Missing image", f"Load {self.image_key_labels[key]} before importing a mask.")
+            QMessageBox.warning(self, "Missing image", f"Load {self._image_label(key)} before importing a mask.")
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, f"Import mask for {self.image_key_labels[key]}", str(Path(image_data.file_path).parent),
+            self, f"Import mask for {self._image_label(key)}", str(Path(image_data.file_path).parent),
             "Images (*.png *.bmp *.tif *.tiff *.jpg *.jpeg)",
         )
         if not path:
@@ -2248,7 +2108,7 @@ class MainWindow(QMainWindow):
         try:
             self._import_mask_from_path(key, path)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
-            QMessageBox.critical(self, "Mask import failed", f"Unable to import the mask for {self.alignment_buttons[key].text()}:\n{exc}")
+            QMessageBox.critical(self, "Mask import failed", f"Unable to import the mask for {self._image_label(key)}:\n{exc}")
 
     def _import_mask_from_path(self, key: str, path: str):
         """Load a mask from a path and refresh the affected previews."""
@@ -2270,7 +2130,7 @@ class MainWindow(QMainWindow):
     def _set_mask_export_path_for_key(self, key: str):
         """Choose and validate the PNG export destination for one image."""
         path, _ = QFileDialog.getSaveFileName(
-            self, f"Set mask export path for {self.image_key_labels[key]}", self.mask_export_paths[key],
+            self, f"Set mask export path for {self._image_label(key)}", self.mask_export_paths[key],
             "PNG images (*.png)", options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not path:
@@ -2283,11 +2143,11 @@ class MainWindow(QMainWindow):
         self.mask_export_paths[key] = path
         self.mask_export_path_fields[key].setText(path)
 
-    def _export_mask_for_key(self, key: str, *, notify: bool = True):
+    def _export_mask_for_key(self, key: str):
         """Export one mask after confirming replacement of an existing file."""
         path = self.mask_export_paths[key]
         if not path:
-            QMessageBox.warning(self, "Missing export path", f"Load {self.image_key_labels[key]} before exporting a mask.")
+            QMessageBox.warning(self, "Missing export path", f"Load {self._image_label(key)} before exporting a mask.")
             return False
         if Path(path).exists() and QMessageBox.question(
             self, "Overwrite mask?", f"{path} already exists. Replace it?",
@@ -2297,10 +2157,8 @@ class MainWindow(QMainWindow):
         try:
             self.images[key].export_mask(path)
         except (OSError, ValueError) as exc:
-            QMessageBox.critical(self, "Mask export failed", f"Unable to export the mask for {self.alignment_buttons[key].text()}:\n{exc}")
+            QMessageBox.critical(self, "Mask export failed", f"Unable to export the mask for {self._image_label(key)}:\n{exc}")
             return False
-        if notify:
-            QMessageBox.information(self, "Mask exported", f"Mask saved to:\n{path}")
         return True
 
     def _export_all_masks(self):
@@ -2310,17 +2168,8 @@ class MainWindow(QMainWindow):
         if len(set(paths)) != len(paths):
             QMessageBox.warning(self, "Mask export failed", "Choose a different export path for each image.")
             return
-        exported = []
-        skipped = []
         for key in self._active_image_keys():
-            if self._export_mask_for_key(key, notify=False):
-                exported.append(self.alignment_buttons[key].text())
-            else:
-                skipped.append(self.alignment_buttons[key].text())
-        details = [f"Exported: {', '.join(exported) if exported else 'none'}."]
-        if skipped:
-            details.append(f"Skipped or failed: {', '.join(skipped)}.")
-        QMessageBox.information(self, "Export all masks", "\n".join(details))
+            self._export_mask_for_key(key)
 
     def _reset_analysis_progress(self, *_args):
         """Clear finished progress once settings or masks change, since the report is out of date."""
@@ -2380,7 +2229,7 @@ class MainWindow(QMainWindow):
                 should_enable = enabled and self.mask_mode == "reference_colour"
                 button.setEnabled(should_enable)
                 if should_enable:
-                    self._apply_button_colour(button, self.mask_reference_colours[key]["paper"])
+                    self._apply_button_colour(button, self.images[key].reference_colours["paper"])
                 else:
                     button.setStyleSheet("background-color: #4d4d4d; color: #7a7a7a; border: 1px solid #666;")
 
@@ -2389,7 +2238,7 @@ class MainWindow(QMainWindow):
                 should_enable = enabled and self.mask_mode == "reference_colour"
                 button.setEnabled(should_enable)
                 if should_enable:
-                    self._apply_button_colour(button, self.mask_reference_colours[key]["ink"])
+                    self._apply_button_colour(button, self.images[key].reference_colours["ink"])
                 else:
                     button.setStyleSheet("background-color: #4d4d4d; color: #7a7a7a; border: 1px solid #666;")
 
@@ -2417,16 +2266,136 @@ class MainWindow(QMainWindow):
             self._display_alignment_image()
         self._refresh_disabled_tooltips()
 
+    MASK_CARD_WIDTH = 250
+    MASK_PREVIEW_HEIGHT = 160
+    _MASK_CARD_DICTS = (
+        "mask_original_labels", "mask_preview_labels", "paper_colour_buttons", "ink_colour_buttons",
+        "mask_generate_buttons", "mask_remove_buttons", "mask_import_buttons", "mask_export_buttons",
+        "mask_export_path_buttons", "mask_export_path_fields", "mask_export_paths", "mask_image_cards",
+        "mask_card_titles",
+    )
+
+    def _tint_content_frame(self, content):
+        """Tint the shared tab frame slightly away from the window colour; it is the only border."""
+        frame = content.parentWidget()
+        window_colour = self.palette().window().color()
+        tint = window_colour.darker(106) if window_colour.lightness() > 128 else window_colour.lighter(120)
+        frame.setStyleSheet(
+            f"#tabViewport {{ background: {tint.name()}; border: 1px solid palette(mid); border-radius: 6px; }}"
+        )
+
+    def _add_mask_card(self, key, pixmap, export_path):
+        """Build the mask card for one loaded image and add it to the mask grid."""
+        card = self._make_image_card()
+        card.setFixedWidth(self.MASK_CARD_WIDTH)
+        card.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Maximum)
+        card_layout = QVBoxLayout(card)
+        card_layout.setSpacing(3)
+
+        title = self._make_card_title("")
+        title.setWordWrap(True)
+        card_layout.addWidget(title)
+
+        original_preview = ZoomableLabel()
+        original_preview.setAlignment(Qt.AlignCenter)
+        original_preview.setFixedHeight(self.MASK_PREVIEW_HEIGHT)
+        original_preview.setStyleSheet("border: 1px solid #888; background: #262626;")
+        card_layout.addWidget(original_preview)
+
+        mask_preview = QLabel("No mask")
+        mask_preview.setAlignment(Qt.AlignCenter)
+        mask_preview.setFixedHeight(self.MASK_PREVIEW_HEIGHT)
+        mask_preview.setStyleSheet("border: 1px solid #888; background: #262626;")
+        card_layout.addWidget(mask_preview)
+
+        colour_row = QHBoxLayout()
+        paper_button = QPushButton("Paper colour")
+        paper_button.setToolTip("Choose the paper reference colour for this image.")
+        paper_button.setMinimumWidth(90)
+        paper_button.clicked.connect(lambda checked, value=key: self._set_mask_reference_colour(value, "paper"))
+        ink_button = QPushButton("Ink colour")
+        ink_button.setToolTip("Choose the ink reference colour for this image.")
+        ink_button.setMinimumWidth(90)
+        ink_button.clicked.connect(lambda checked, value=key: self._set_mask_reference_colour(value, "ink"))
+        colour_row.addWidget(paper_button)
+        colour_row.addWidget(ink_button)
+        card_layout.addLayout(colour_row)
+
+        generate_button = QPushButton("Generate mask")
+        generate_button.setToolTip("Generate paper and ink masks for this image using the current settings.")
+        generate_button.clicked.connect(lambda checked, value=key: self._generate_mask_for_key(value))
+        remove_button = QPushButton("Remove mask")
+        remove_button.setToolTip("Remove the generated masks for this image.")
+        remove_button.clicked.connect(lambda checked, value=key: self._remove_mask_for_key(value))
+        mask_row = QHBoxLayout()
+        mask_row.addWidget(generate_button)
+        mask_row.addWidget(remove_button)
+        card_layout.addLayout(mask_row)
+
+        file_row = QHBoxLayout()
+        import_button = QPushButton("Import mask")
+        import_button.setToolTip("Import a colour mask for this image.")
+        import_button.clicked.connect(lambda checked, value=key: self._import_mask_for_key(value))
+        export_button = QPushButton("Export mask")
+        export_button.setToolTip("Export the mask for this image as a PNG image.")
+        export_button.clicked.connect(lambda checked, value=key: self._export_mask_for_key(value))
+        file_row.addWidget(import_button)
+        file_row.addWidget(export_button)
+        card_layout.addLayout(file_row)
+
+        export_path_button = QPushButton("🗀")
+        export_path_button.setStyleSheet("font-weight: bold;")
+        export_path_button.setFixedWidth(32)
+        export_path_button.setToolTip("Choose the mask export folder and filename for this image.")
+        export_path_button.clicked.connect(lambda checked, value=key: self._set_mask_export_path_for_key(value))
+        export_path_field = QLineEdit(export_path)
+        export_path_field.setReadOnly(True)
+        export_path_field.setPlaceholderText("Export path set when image is loaded")
+        export_path_field.setToolTip("Current mask export path for this image.")
+        export_path_field.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        path_row = QHBoxLayout()
+        path_row.addWidget(export_path_field)
+        path_row.addWidget(export_path_button)
+        card_layout.addLayout(path_row)
+
+        original_preview.setPixmap(pixmap)
+        self.mask_original_labels[key] = original_preview
+        self.mask_preview_labels[key] = mask_preview
+        self.paper_colour_buttons[key] = paper_button
+        self.ink_colour_buttons[key] = ink_button
+        self.mask_generate_buttons[key] = generate_button
+        self.mask_remove_buttons[key] = remove_button
+        self.mask_import_buttons[key] = import_button
+        self.mask_export_buttons[key] = export_button
+        self.mask_export_path_buttons[key] = export_path_button
+        self.mask_export_path_fields[key] = export_path_field
+        self.mask_export_paths[key] = export_path
+        self.mask_image_cards[key] = card
+        self.mask_card_titles[key] = title
+        self.mask_cards_area.add_card(card)
+
+    def _remove_mask_card(self, key):
+        """Delete the mask card and its control references for one image."""
+        card = self.mask_image_cards.get(key)
+        for name in self._MASK_CARD_DICTS:
+            getattr(self, name).pop(key, None)
+        if card is not None:
+            self.mask_cards_area.remove_card(card)
+
+    def _sync_mask_cards(self):
+        """Order the mask cards before-then-after (as in the load tab), retitle them, and apply the mask settings."""
+        keys = [key for key in self._active_image_keys() if key in self.mask_image_cards]
+        self.mask_cards_area.set_order([self.mask_image_cards[key] for key in keys])
+        for key in keys:
+            self.mask_card_titles[key].setText(self._image_label(key))
+        self._set_mask_controls_enabled(self.use_mask_checkbox.isChecked())
+
     def _create_mask_tab(self):
         """Create the tab for preparing and previewing paper and ink masks."""
         page = QWidget()
         layout, content = self._split_tab(page)
 
-        settings_group = QGroupBox("Mask settings")
-        settings_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        settings_layout = QVBoxLayout(settings_group)
-        settings_layout.setSpacing(6)
-        settings_layout.setContentsMargins(8, 8, 8, 8)
+        settings_group, settings_layout = self._make_settings_group("Mask settings")
 
         self.use_mask_checkbox = QCheckBox("Use mask")
         self.use_mask_checkbox.setToolTip("Enable mask generation and allow masks to be used in the analysis.")
@@ -2510,97 +2479,9 @@ class MainWindow(QMainWindow):
         self.mask_export_paths = {}
         self.mask_image_cards = {}
         self.mask_card_titles = {}
-        grid = QGridLayout()
-        grid.setAlignment(Qt.AlignTop)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(8)
-        for col, key in enumerate(["B1", "B2", "A"]):
-            card = self._make_image_card()
-            card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-            card_layout = QVBoxLayout(card)
-            card_layout.setSpacing(3)
-
-            title = self._make_card_title(self.image_key_labels[key])
-            self.mask_card_titles[key] = title
-            card_layout.addWidget(title)
-
-            original_preview = ZoomableLabel(f"Original {key}")
-            original_preview.setAlignment(Qt.AlignCenter)
-            original_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            original_preview.setStyleSheet("border: 1px solid #888; background: #262626;")
-            card_layout.addWidget(original_preview)
-
-            mask_preview = QLabel(f"Mask {key}")
-            mask_preview.setAlignment(Qt.AlignCenter)
-            mask_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            mask_preview.setStyleSheet("border: 1px solid #888; background: #262626;")
-            card_layout.addWidget(mask_preview)
-
-            colour_row = QHBoxLayout()
-            paper_button = QPushButton("Paper colour")
-            paper_button.setToolTip(f"Choose the paper reference colour for {self.image_key_labels[key]}.")
-            paper_button.setMinimumWidth(90)
-            paper_button.clicked.connect(lambda checked, value=key: self._set_mask_reference_colour(value, "paper"))
-            ink_button = QPushButton("Ink colour")
-            ink_button.setToolTip(f"Choose the ink reference colour for {self.image_key_labels[key]}.")
-            ink_button.setMinimumWidth(90)
-            ink_button.clicked.connect(lambda checked, value=key: self._set_mask_reference_colour(value, "ink"))
-            colour_row.addWidget(paper_button)
-            colour_row.addWidget(ink_button)
-            card_layout.addLayout(colour_row)
-
-            button = QPushButton("Generate mask")
-            button.setToolTip(f"Generate paper and ink masks for {self.image_key_labels[key]} using the current settings.")
-            button.setMinimumWidth(120)
-            button.clicked.connect(lambda checked, value=key: self._generate_mask_for_key(value))
-            remove_button = QPushButton("Remove mask")
-            remove_button.setToolTip(f"Remove the generated masks for {self.image_key_labels[key]}.")
-            remove_button.setMinimumWidth(120)
-            remove_button.clicked.connect(lambda checked, value=key: self._remove_mask_for_key(value))
-            mask_row = QHBoxLayout()
-            mask_row.addWidget(button)
-            mask_row.addWidget(remove_button)
-            card_layout.addLayout(mask_row)
-
-            file_row = QHBoxLayout()
-            import_button = QPushButton("Import mask")
-            import_button.setToolTip(f"Import a colour mask for {self.image_key_labels[key]}.")
-            import_button.clicked.connect(lambda checked, value=key: self._import_mask_for_key(value))
-            export_button = QPushButton("Export mask")
-            export_button.setToolTip(f"Export the mask for {self.image_key_labels[key]} as a PNG image.")
-            export_button.clicked.connect(lambda checked, value=key: self._export_mask_for_key(value))
-            file_row.addWidget(import_button)
-            file_row.addWidget(export_button)
-            card_layout.addLayout(file_row)
-
-            export_path_button = QPushButton("🗀")
-            export_path_button.setStyleSheet("font-weight: bold;")
-            export_path_button.setFixedWidth(32)
-            export_path_button.setToolTip(f"Choose the mask export folder and filename for {self.image_key_labels[key]}.")
-            export_path_button.clicked.connect(lambda checked, value=key: self._set_mask_export_path_for_key(value))
-            export_path_field = QLineEdit()
-            export_path_field.setReadOnly(True)
-            export_path_field.setPlaceholderText("Export path set when image is loaded")
-            export_path_field.setToolTip(f"Current mask export path for {self.image_key_labels[key]}.")
-            export_path_field.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            path_row = QHBoxLayout()
-            path_row.addWidget(export_path_field)
-            path_row.addWidget(export_path_button)
-            card_layout.addLayout(path_row)
-
-            self.mask_original_labels[key] = original_preview
-            self.mask_preview_labels[key] = mask_preview
-            self.paper_colour_buttons[key] = paper_button
-            self.ink_colour_buttons[key] = ink_button
-            self.mask_generate_buttons[key] = button
-            self.mask_remove_buttons[key] = remove_button
-            self.mask_import_buttons[key] = import_button
-            self.mask_export_buttons[key] = export_button
-            self.mask_export_path_buttons[key] = export_path_button
-            self.mask_export_path_fields[key] = export_path_field
-            self.mask_export_paths[key] = ""
-            self.mask_image_cards[key] = card
-            grid.addWidget(card, 0, col)
+        self.mask_cards_area = CardGridArea()
+        content.setContentsMargins(0, 0, 0, 0)
+        content.addWidget(self.mask_cards_area)
 
         self.change_all_paper_button = QPushButton("Set paper colours")
         self.change_all_paper_button.setToolTip("Set the same paper reference colour for all selected images.")
@@ -2646,13 +2527,20 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.mask_progress_bar)
         layout.addWidget(self.mask_progress_label)
 
-        content.addLayout(grid)
-        content.addStretch(1)
         self._update_reference_colour_buttons()
         self._update_mask_generation_button_text()
         self._set_mask_controls_enabled(self.use_mask_checkbox.isChecked())
         self._set_mask_mode("luminance")
         return page
+
+    def _make_settings_group(self, title):
+        """Create the single titled group that holds a tab's options, with shared spacing."""
+        group = QGroupBox(title)
+        group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        group_layout = QVBoxLayout(group)
+        group_layout.setSpacing(6)
+        group_layout.setContentsMargins(8, 8, 8, 8)
+        return group, group_layout
 
     def _add_options_heading(self, layout, text):
         """Add a bold section title to the analysis options."""
@@ -2807,9 +2695,9 @@ class MainWindow(QMainWindow):
             slider.sync_editor()
 
         intersection_enabled = (
-            options.use_masks and self.image_mode != "single" and self._images_have_identical_resolution()
+            options.use_masks and len(self._active_image_keys()) > 1 and self._images_have_identical_resolution()
         )
-        per_pixel_enabled = self.image_mode != "single" and not (options.use_masks and not options.intersection_mask)
+        per_pixel_enabled = bool(self._after_ids()) and not (options.use_masks and not options.intersection_mask)
         heatmap_enabled = options.per_pixel_comparison and per_pixel_enabled
 
         if hasattr(self, "intersection_mask_checkbox"):
@@ -2844,15 +2732,15 @@ class MainWindow(QMainWindow):
     def _create_analysis_options_tab(self):
         """Tab 4: configure and run the analysis, with the report beside the settings."""
         page = QWidget()
-        page_layout = QVBoxLayout(page)
-        columns = QHBoxLayout()
-        page_layout.addLayout(columns, 1)
+        layout, content = self._split_tab(page)
 
         # The status text is still updated by the workflow but is not shown above the report.
         self.status_label = QLabel("Load the selected images for analysis.")
 
         self.report = QTextEdit()
         self.report.setReadOnly(True)
+        self.report.setFrameShape(QFrame.NoFrame)
+        self.report.setStyleSheet("QTextEdit { background: transparent; }")
         report_font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         report_font.setPointSize(10)
         self.report.setFont(report_font)
@@ -2860,18 +2748,9 @@ class MainWindow(QMainWindow):
         self.report.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.report.setMinimumHeight(0)
         self.report.setPlaceholderText("Analysis summary will appear here.")
+        content.addWidget(self.report)
 
-        settings_page = QWidget()
-        settings_page.setFixedWidth(250)
-        columns.addWidget(settings_page)
-        columns.addWidget(self.report, 1)
-        layout = QVBoxLayout(settings_page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setAlignment(Qt.AlignTop)
-
-        self.analysis_settings_group = QGroupBox("Comparison settings")
-        self.analysis_settings_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        options_layout = QVBoxLayout(self.analysis_settings_group)
+        self.analysis_settings_group, options_layout = self._make_settings_group("Comparison settings")
 
         self.show_anaysis_options_checkbox = QCheckBox("Show analysis options")
         self.show_anaysis_options_checkbox.setToolTip("Include the selected analysis settings in the results report.")
@@ -3117,9 +2996,10 @@ class MainWindow(QMainWindow):
     def _create_image_results_tab(self):
         """Tab 5: reserve a place for future image results."""
         page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setAlignment(Qt.AlignTop)
-        layout.addWidget(QLabel("Image results are not available yet."))
+        layout, content = self._split_tab(page)
+        label = QLabel("Image results are not available yet.")
+        label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        content.addWidget(label)
         return page
 
     def dict_to_string(self, d, indent=" "*4, section_break="", _level=0):
@@ -3146,7 +3026,7 @@ class MainWindow(QMainWindow):
         """Start the comparison for the loaded images."""
         if self._analysis_thread is not None or not self.analyze_button.isEnabled():
             return
-        if any(self.images[key].pixels.get("rgb") is None for key in self._active_image_keys()):
+        if not self._images_ready() or any(self.images[key].pixels.get("rgb") is None for key in self._active_image_keys()):
             QMessageBox.warning(self, "Missing input", "Load the selected images before running the analysis.")
             return
 
@@ -3165,8 +3045,12 @@ class MainWindow(QMainWindow):
         self.analysis_progress_bar.setValue(0)
         self.status_label.setText("Analysis in progress. The previous report remains visible until it completes.")
 
-        images = {key: self.images[key] for key in self._active_image_keys()}
-        self._analysis_thread = AnalysisThread(images, self.analysis_options, self, mode=self.image_mode)
+        self._analysis_thread = AnalysisThread(
+            [self.images[key] for key in self._before_ids()],
+            [self.images[key] for key in self._after_ids()],
+            self.analysis_options,
+            self,
+        )
         self._analysis_thread.progress.connect(self._analysis_progress)
         self._analysis_thread.finished.connect(self._analysis_finished)
         self._analysis_thread.start()
@@ -3189,7 +3073,7 @@ class MainWindow(QMainWindow):
             return
         self.analysis_progress_bar.setValue(((2 * task - 1) * 100 + total) // (2 * total))
         suffix = " (closing when finished)" if self._close_after_analysis else ""
-        self.analysis_progress_label.setText(f"Task {task}/{total}: {description}{suffix}")
+        self.analysis_progress_label.setText(f"{description} ({task}/{total}).{suffix}")
 
     def _analysis_finished(self):
         """Publish successful results and restore controls after the worker finishes."""
@@ -3209,11 +3093,12 @@ class MainWindow(QMainWindow):
                 return
             summary_lines = self.dict_to_string(thread.result, indent=" "*4, section_break="\n"+("-" * 64)+"\n")
             self.report.setPlainText(summary_lines + "\n")
-            if self.image_mode == "single":
-                self.status_label.setText("Analysis complete. The report describes the image.")
+            if not thread.after_images:
+                noun = "image" if len(thread.before_images) == 1 else "images"
+                self.status_label.setText(f"Analysis complete. The report describes the {noun}.")
             else:
                 self.status_label.setText("Analysis complete. The report compares the before and after images.")
-            self.analysis_progress_label.setText(f"Analysis complete ({thread.total_tasks}/{thread.total_tasks} tasks).")
+            self.analysis_progress_label.setText(f"Analysis complete ({thread.total_tasks}/{thread.total_tasks}).")
             self.analysis_progress_bar.setValue(100)
             for tab in (self.image_results_tab,):
                 self.tab_widget.setTabEnabled(self.tab_widget.indexOf(tab), True)

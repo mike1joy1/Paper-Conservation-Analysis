@@ -19,7 +19,7 @@ from skimage.color import deltaE_ciede94, deltaE_ciede2000, deltaE_cmc
 from .analysis import compute_deltas, compute_ink_mask
 from .image_state import analysis_options, image_data_colour
 
-__all__ = ["image_analysis_b1_b2_a", "describe_region_change"]
+__all__ = ["image_analysis", "describe_region_change"]
 
 def save_rgb_image(arr, folder, name, ext="png"):
     """
@@ -600,22 +600,35 @@ def format_data_out(raw_data, paper_diff_text, ink_diff_text, c0, c1, c2, use_ma
 
 
 
-def _compare_configured_images(images, paper_masks, ink_masks, use_masks, mode,
+def _image_names(before_count, after_count, suffix=""):
+    """Name each image ("b1".., "a1"..); a group is only numbered when it holds several images."""
+    if before_count == 1 and after_count == 0:
+        return {"b1": "Image"}
+    names = {}
+    for group, prefix, count in (("Before", "b", before_count), ("After", "a", after_count)):
+        for index in range(1, count + 1):
+            names[f"{prefix}{index}"] = f"{group}{suffix}" if count == 1 else f"{group}{suffix} {index}"
+    return names
+
+
+def _half_range(values):
+    """Return half the spread of the replicate values, or None for a single value."""
+    if len(values) < 2:
+        return None
+    return (np.max(values, axis=0) - np.min(values, axis=0)) / 2
+
+
+def _combine_uncertainties(*uncertainties):
+    """Add independent uncertainties in quadrature, ignoring those that are unavailable."""
+    present = [value for value in uncertainties if value is not None]
+    if not present:
+        return None
+    return np.sqrt(sum(np.square(value) for value in present))
+
+
+def _compare_configured_images(images, paper_masks, ink_masks, use_masks, before_keys, after_keys,
                                scale, distance_fn, check_cancelled, progress, colour_space):
-    """Calculate region statistics and paired distances for the selected image configuration."""
-    groups = {
-        "single": (("b1",), ()),
-        "two_before": (("b1", "b2"), ("a",)),
-        "one_each": (("b1",), ("a",)),
-        "two_after": (("b1",), ("b2", "a")),
-    }
-    labels = {
-        "single": {"b1": "Image"},
-        "two_before": {"b1": "Before Image 1", "b2": "Before Image 2", "a": "After Image"},
-        "one_each": {"b1": "Before Image", "a": "After Image"},
-        "two_after": {"b1": "Before Image", "b2": "After Image 1", "a": "After Image 2"},
-    }
-    before_keys, after_keys = groups[mode]
+    """Calculate region statistics and paired distances for any number of before and after images."""
     output = {}
     for region, masks in (("paper", paper_masks), ("ink", ink_masks)):
         if region == "ink" and not use_masks:
@@ -623,27 +636,25 @@ def _compare_configured_images(images, paper_masks, ink_masks, use_masks, mode,
         measurements = {}
         for key in before_keys + after_keys:
             if progress is not None:
-                progress(f"Analysing {colour_space} {region}: {labels[mode][key]}")
+                progress(f"Analysing {colour_space} {region}: {key.upper()}")
             measurements[key] = image_avg_sd(images[key], masks[key], check_cancelled)
 
         def summarize(keys, index):
             values = [measurements[key][index] * scale for key in keys]
-            mean = sum(values) / len(values)
-            uncertainty = abs(values[0] - values[1]) / 2 if len(values) == 2 else None
-            return mean, uncertainty
+            return sum(values) / len(values), _half_range(values)
 
         region_data = {}
         for index, name in enumerate(("avg", "sd")):
             before, before_pm = summarize(before_keys, index)
             if not after_keys:
                 region_data.setdefault("image", {})[name] = before
-                region_data["image"][name + "_pm"] = None
+                region_data["image"][name + "_pm"] = before_pm
                 continue
             after, after_pm = summarize(after_keys, index)
             for section, value, uncertainty in (
                 ("before", before, before_pm),
                 ("after", after, after_pm),
-                ("change", after - before, before_pm if before_pm is not None else after_pm),
+                ("change", after - before, _combine_uncertainties(before_pm, after_pm)),
             ):
                 region_data.setdefault(section, {})[name] = value
                 region_data[section][name + "_pm"] = uncertainty
@@ -655,11 +666,10 @@ def _compare_configured_images(images, paper_masks, ink_masks, use_masks, mode,
             distance_fn(measurements[before][0], measurements[after][0])
             for before in before_keys for after in after_keys
         ]
-        region_data["delta_e"] = {
-            name: (sum(item[name] for item in distances) / len(distances),
-                   abs(distances[0][name] - distances[1][name]) / 2 if len(distances) == 2 else None)
-            for name in distances[0]
-        }
+        region_data["delta_e"] = {}
+        for name in distances[0]:
+            values = [item[name] for item in distances]
+            region_data["delta_e"][name] = (sum(values) / len(values), _half_range(values))
         output[region] = region_data
     return output
 
@@ -732,8 +742,28 @@ def _image_report_data(image, paper_mask, ink_mask):
     }
 
 
-def _analyze_single_image(image, op, progress, check_cancelled):
-    """Report one image's masked colour statistics without comparison metrics."""
+def image_analysis(
+    before_images: list[image_data_colour],
+    after_images: list[image_data_colour],
+    op: analysis_options,
+    progress: Callable[[str], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> dict:
+    """Analyse any number of before images (at least one) and after images and return the formatted report.
+
+    Without after images only the image data and colour statistics are reported. Otherwise the
+    before and after images are each averaged (with half their spread as the uncertainty) and compared.
+    If provided, progress is called with each task's description as it starts.
+    check_cancelled may raise to stop the analysis between expensive operations.
+    """
+    if not before_images:
+        raise ValueError("At least one before image is required.")
+    images = {f"b{index}": image for index, image in enumerate(before_images, start=1)}
+    images.update({f"a{index}": image for index, image in enumerate(after_images, start=1)})
+    before_keys = [key for key in images if key.startswith("b")]
+    after_keys = [key for key in images if key.startswith("a")]
+    compare = bool(after_keys)
+
     if check_cancelled is not None:
         check_cancelled()
     if progress is not None:
@@ -741,11 +771,25 @@ def _analyze_single_image(image, op, progress, check_cancelled):
     results = {}
     if op.show_analysis_options:
         results["Analysis Options"] = op.to_dict()
-    paper = image.masks["paper"]
-    ink = image.masks["ink"]
-    if not op.use_masks:
-        paper = np.ones_like(paper, dtype=bool)
-        ink = np.ones_like(ink, dtype=bool)
+
+    paper_mask = {}
+    ink_mask = {}
+    for key, image in images.items():
+        if check_cancelled is not None:
+            check_cancelled()
+        paper = image.masks["paper"]
+        ink = image.masks["ink"]
+        if not op.use_masks:
+            paper = np.ones_like(paper, dtype=bool)
+            ink = np.ones_like(ink, dtype=bool)
+        paper_mask[key] = paper
+        ink_mask[key] = ink
+    if op.use_masks and op.intersection_mask and len(images) > 1:
+        if op.int_paper_mask is not None:
+            paper_mask = {key: op.int_paper_mask for key in images}
+        if op.int_ink_mask is not None:
+            ink_mask = {key: op.int_ink_mask for key in images}
+
     if check_cancelled is not None:
         check_cancelled()
     if progress is not None:
@@ -753,11 +797,19 @@ def _analyze_single_image(image, op, progress, check_cancelled):
     if op.show_image_data:
         if progress is not None:
             progress("Compiling image data")
-        results["Image Data"] = {"Image": _image_report_data(image, paper, ink)}
+        results["Image Data"] = {}
+        for key, image in images.items():
+            if check_cancelled is not None:
+                check_cancelled()
+            title = "Image" if len(images) == 1 else f"{'Before' if key[0] == 'b' else 'After'} image {key[1:]}"
+            file_name = os.path.basename(image.file_path) if getattr(image, "file_path", None) else ""
+            if file_name:
+                title = f"{title} ({file_name})"
+            results["Image Data"][title] = _image_report_data(image, paper_mask[key], ink_mask[key])
 
-    for enabled, space, heading, channels, distance_fn in (
-        (op.rgb_comparison, "sRGB", "sRGB colour space", ("R", "G", "B"), rgb_distance_dict),
-        (op.lab_comparison, "CEILAB", "CEILAB (L*a*b*) colour space", ("L*", "a*", "b*"), delta_e_dict),
+    for enabled, space, channels, distance_fn in (
+        (op.rgb_comparison, "sRGB", ("R", "G", "B"), rgb_distance_dict),
+        (op.lab_comparison, "CEILAB", ("L*", "a*", "b*"), delta_e_dict),
     ):
         if not enabled:
             continue
@@ -765,312 +817,30 @@ def _analyze_single_image(image, op, progress, check_cancelled):
             progress(f"Analysing {space} colours")
         channel_dps, delta_e_dp = _channel_decimals(op, space)
         if space == "sRGB":
+            heading = "Overall change in sRGB colour space" if compare else "sRGB colour space"
             scale = op.srgb_scale
             results[heading] = {"(Scale": f"{0.0:.{channel_dps[0]}f} to {scale:.{channel_dps[0]}f})"}
-            pixels = image.get_pixels("rgb")
+            pixels = {key: image.get_pixels("rgb") for key, image in images.items()}
+            describe, delta_e_heading = describe_rgb_change, "Colour Difference (sRGB)"
         else:
+            heading = "Overall change in CEILAB (L*a*b*) colour space" if compare else "CEILAB (L*a*b*) colour space"
             scale = _ceilab_channel_scale(op)
             results[heading] = _ceilab_scale_heading(op, channel_dps)
-            pixels = image.get_pixels("lab")
-        if op.mean_comparison:
-            raw = _compare_configured_images(
-                {"b1": pixels}, {"b1": paper}, {"b1": ink}, op.use_masks, "single",
-                scale, distance_fn, check_cancelled, progress, space,
-            )
-            results[heading].update(_format_configured_data(
-                raw, (), (), channels, op.use_masks, channel_dps, "", delta_e_dp))
-    if check_cancelled is not None:
-        check_cancelled()
-    return results
-
-
-def image_analysis_b1_b2_a(
-    b1: image_data_colour,
-    b2: image_data_colour | None,
-    a: image_data_colour | None,
-    op: analysis_options,
-    progress: Callable[[str], None] | None = None,
-    check_cancelled: Callable[[], None] | None = None,
-    mode: str = "two_before",
-) -> dict:
-    """Compare the configured before and after images and return the formatted report.
-
-    If provided, progress is called with each task's description as it starts.
-    check_cancelled may raise to stop the analysis between expensive operations.
-    """
-
-    if mode not in ("single", "two_before", "one_each", "two_after"):
-        raise ValueError(f"Unknown image configuration: {mode}")
-    if mode == "single":
-        return _analyze_single_image(b1, op, progress, check_cancelled)
-    if a is None:
-        raise ValueError("The selected configuration requires an after image.")
-    if mode == "one_each":
-        b2 = b1
-    elif b2 is None:
-        raise ValueError("The selected configuration requires a middle image.")
-
-    if check_cancelled is not None:
-        check_cancelled()
-    if progress is not None:
-        progress("Preparing masks and image data")
-
-    # Output options
-    results = dict()
-
-    if op.show_analysis_options:
-        results["Analysis Options"] = op.to_dict()
-
-    if op.use_masks:
-        # Get masks
-        individual_paper_mask = (not op.intersection_mask) or (op.int_paper_mask is None)
-        individual_ink_mask = (not op.intersection_mask) or (op.int_ink_mask is None)
-        
-        if individual_paper_mask:
-            paper_mask = {
-                "b1": b1.masks["paper"],
-                "b2": b2.masks["paper"],
-                "a": a.masks["paper"]
-            }
-        else:
-            paper_mask = {
-                    "b1": op.int_paper_mask,
-                    "b2": op.int_paper_mask,
-                    "a": op.int_paper_mask
-            }
-
-        if individual_ink_mask:
-            ink_mask = {
-                "b1": b1.masks["ink"],
-                "b2": b2.masks["ink"],
-                "a": a.masks["ink"]
-            }
-        else:
-            ink_mask = {
-                    "b1": op.int_ink_mask,
-                    "b2": op.int_ink_mask,
-                    "a": op.int_ink_mask
-            }
-        
-    else: # No masks, so just use all pixels
-        paper_mask = {
-            "b1": b1.masks["paper"],
-            "b2": b2.masks["paper"],
-            "a": a.masks["paper"]
-        }
-        ink_mask = {
-            "b1": b1.masks["ink"],
-            "b2": b2.masks["ink"],
-            "a": a.masks["ink"]
-        }
-
-        for k in paper_mask:
-            if check_cancelled is not None:
-                check_cancelled()
-            paper_mask[k] = np.ones_like(paper_mask[k], dtype=bool)
-        for k in ink_mask:
-            if check_cancelled is not None:
-                check_cancelled()
-            ink_mask[k] = np.ones_like(ink_mask[k], dtype=bool)
-
-    if check_cancelled is not None:
-        check_cancelled()
-    if progress is not None:
-        progress("Summarising mask data")
-    # mask test
-    total_pixels = {
-        "b1": np.prod(b1.pixels.get("rgb").shape[:2]),
-        "b2": np.prod(b2.pixels.get("rgb").shape[:2]),
-        "a": np.prod(a.pixels.get("rgb").shape[:2])
-    }
-    paper_pixels = {
-        "b1": np.sum(paper_mask["b1"])/3,
-        "b2": np.sum(paper_mask["b2"])/3,
-        "a": np.sum(paper_mask["a"])/3
-    }
-    if check_cancelled is not None:
-        check_cancelled()
-    ink_pixels = {
-        "b1": np.sum(ink_mask["b1"])/3,
-        "b2": np.sum(ink_mask["b2"])/3,
-        "a": np.sum(ink_mask["a"])/3
-    }
-    if check_cancelled is not None:
-        check_cancelled()
-    test_union_mask = {
-        "b1": np.maximum(paper_mask["b1"], ink_mask["b1"]),
-        "b2": np.maximum(paper_mask["b2"], ink_mask["b2"]),
-        "a": np.maximum(paper_mask["a"], ink_mask["a"])
-    }
-    if check_cancelled is not None:
-        check_cancelled()
-    test_intersection_mask = {
-        "b1": np.minimum(paper_mask["b1"], ink_mask["b1"]),
-        "b2": np.minimum(paper_mask["b2"], ink_mask["b2"]),
-        "a": np.minimum(paper_mask["a"], ink_mask["a"])
-    }
-
-    if op.show_image_data:
-        if progress is not None:
-            progress("Compiling image data")
-        results["Image Data"] = {
-            "Before 1": _image_report_data(b1, paper_mask["b1"], ink_mask["b1"]),
-            "Before 2": {
-                "Image Array Shape": b2.get_pixels("rgb").shape,
-                "Resolution": str(b2.pixels.get("rgb").shape[0]) + "x" + str(b2.pixels.get("rgb").shape[1]),
-                "Total Pixels": str(np.prod(b2.pixels.get("rgb").shape[:2])),
-                "Paper Mask Array Shape": paper_mask["b2"].shape,
-                "Paper Pixels": str(np.sum(paper_mask["b2"])/3),
-                "Paper Percentage": str((np.sum(paper_mask["b2"])/3)/np.prod(b2.pixels.get("rgb").shape[:2])*100.0),
-                "Ink Mask Array Shape": ink_mask["b2"].shape,
-                "Ink Pixels": str(np.sum(ink_mask["b2"])/3),
-                "Ink Percentage": str((np.sum(ink_mask["b2"])/3)/np.prod(b2.pixels.get("rgb").shape[:2])*100.0),
-                "Unused Pixels": str(np.prod(b2.pixels.get("rgb").shape[:2])-np.sum(test_union_mask["b2"])/3),
-                "Unused Percentage": str((np.prod(b2.pixels.get("rgb").shape[:2])-np.sum(test_union_mask["b2"])/3)/np.prod(b2.pixels.get("rgb").shape[:2])*100.0),
-                "Pixels in Both": str(np.sum(test_intersection_mask["b2"])/3),
-                "Pixels in Both Percentage": str((np.sum(test_intersection_mask["b2"])/3)/np.prod(b2.pixels.get("rgb").shape[:2])*100.0)
-            },
-            "After": {
-                "Image Array Shape": a.get_pixels("rgb").shape,
-                "Resolution": str(a.pixels.get("rgb").shape[0]) + "x" + str(a.pixels.get("rgb").shape[1]),
-                "Total Pixels": str(np.prod(a.pixels.get("rgb").shape[:2])),
-                "Paper Mask Array Shape": paper_mask["a"].shape,
-                "Paper Pixels": str(np.sum(paper_mask["a"])/3),
-                "Paper Percentage": str((np.sum(paper_mask["a"])/3)/np.prod(a.pixels.get("rgb").shape[:2])*100.0),
-                "Ink Mask Array Shape": ink_mask["a"].shape,
-                "Ink Pixels": str(np.sum(ink_mask["a"])/3),
-                "Ink Percentage": str((np.sum(ink_mask["a"])/3)/np.prod(a.pixels.get("rgb").shape[:2])*100.0),
-                "Unused Pixels": str(np.prod(a.pixels.get("rgb").shape[:2])-np.sum(test_union_mask["a"])/3),
-                "Unused Percentage": str((np.prod(a.pixels.get("rgb").shape[:2])-np.sum(test_union_mask["a"])/3)/np.prod(a.pixels.get("rgb").shape[:2])*100.0),
-                "Pixels in Both": str(np.sum(test_intersection_mask["a"])/3),
-                "Pixels in Both Percentage": str((np.sum(test_intersection_mask["a"])/3)/np.prod(a.pixels.get("rgb").shape[:2])*100.0)
-            }
-        }
-
-    if op.show_image_data:
-        image_data = results["Image Data"]
-        if mode == "one_each":
-            results["Image Data"] = {"Before": image_data["Before 1"], "After": image_data["After"]}
-        elif mode == "two_after":
-            results["Image Data"] = {
-                "Before": image_data["Before 1"],
-                "After 1": image_data["Before 2"],
-                "After 2": image_data["After"],
-            }
-
-    srgb_dps, srgb_de_dp = _channel_decimals(op, "sRGB")
-    ceilab_dps, ceilab_de_dp = _channel_decimals(op, "CEILAB")
-
-    # sRGB comparisons
-    if op.rgb_comparison:
-        if progress is not None:
-            progress("Analysing sRGB colours")
-        srgb_scale = op.srgb_scale
-        rgb = {
-            "b1": b1.get_pixels("rgb"),
-            "b2": b2.get_pixels("rgb"),
-            "a": a.get_pixels("rgb")
-        }
-
-        # mean comparison
-        srgb_mean_heading = "Overall change in sRGB colour space"
-        results[srgb_mean_heading] = {"(Scale": f"{0.0:.{srgb_dps[0]}f} to {srgb_scale:.{srgb_dps[0]}f})"}
-
-        if op.mean_comparison:
-            raw_data_rgb = _compare_configured_images(rgb, paper_mask, ink_mask, op.use_masks, mode, srgb_scale, rgb_distance_dict, check_cancelled, progress, "sRGB")
-            
-            rgb_paper_diff_text = describe_rgb_change(raw_data_rgb["paper"]["change"]["avg"]/srgb_scale)
-            if op.use_masks:
-                rgb_ink_diff_text = describe_rgb_change(raw_data_rgb["ink"]["change"]["avg"]/srgb_scale)
-            else:
-                rgb_ink_diff_text = ["","",""]
-
-            results[srgb_mean_heading].update(_format_configured_data(raw_data_rgb, rgb_paper_diff_text, rgb_ink_diff_text, ("R", "G", "B"), op.use_masks, srgb_dps, "Colour Difference (sRGB)", srgb_de_dp))
-
-        # Per-pixel comparison (todo)
-        if op.per_pixel_comparison:
-            """
-            rgb_tile_images = {
-                "b1": split_image(rgb["b1"],op.heatmap_grid_size_x,op.heatmap_grid_size_y),
-                "b2": split_image(rgb["b2"],op.heatmap_grid_size_x,op.heatmap_grid_size_y),
-                "a": split_image(rgb["a"],op.heatmap_grid_size_x,op.heatmap_grid_size_y)
-            }
-
-            tile_mask_paper = {
-                "b1": split_image(paper_mask["b1"],op.heatmap_grid_size_x,op.heatmap_grid_size_y),
-                "b2": split_image(paper_mask["b2"],op.heatmap_grid_size_x,op.heatmap_grid_size_y),
-                "a": split_image(paper_mask["a"],op.heatmap_grid_size_x,op.heatmap_grid_size_y)
-            }
-
-            rgb_reduced_tile_images = dict()
-            for k in rgb_tile_images:
-                rgb_reduced_tile_images[k] = grid_averages(rgb_tile_images[k],tile_mask_paper[k])
-
-            # Compare each chunk before and after
-            rgb_reduced_tile_images["b_avg"] = (rgb_reduced_tile_images["b1"] + rgb_reduced_tile_images["b2"]) / 2.0
-            rgb_reduced_tile_images["diff"] = rgb_reduced_tile_images["a"]-rgb_reduced_tile_images["b_avg"]
-            """
-
-            # Process raw numbers into mean change and sd
-
-
-            # Add to results
-
-
-            # Make R, G and B change comparison heatmaps, recolour based on scale
-
-            # Make all heatmaps ready to show on UI
-            h = len(rgb["b1"])
-            w = len(rgb["b1"][0])
-
-            """
-            #debug test for saving heatmaps
-            for k in rgb_reduced_tile_images:
-                save_rgb_image(rgb_reduced_tile_images[k],"debug_heatmap",k)
-                
-                img = upscale_blocky(rgb_reduced_tile_images[k], h, w, dtype=np.float32)
-                save_rgb_image(img,"debug_heatmap",k+"_block")
-
-                img = upscale_smooth(rgb_reduced_tile_images[k], h, w, dtype=np.float32)
-                save_rgb_image(img,"debug_heatmap",k+"_smooth")
-            """
-
-            # Make UI for heatmaps and have button for save as png (same res as original) 
-
-
-
-    # CEILAB comparisons
-    if op.lab_comparison:
-        if progress is not None:
-            progress("Analysing CEILAB colours")
-        ceilab_scale = _ceilab_channel_scale(op)
-        lab = {
-            "b1": b1.get_pixels("lab"),
-            "b2": b2.get_pixels("lab"),
-            "a": a.get_pixels("lab")
-        }
-
-        ceilab_mean_heading = "Overall change in CEILAB (L*a*b*) colour space"
-        results[ceilab_mean_heading] = _ceilab_scale_heading(op, ceilab_dps)
-
-        # mean comparison
-        if op.mean_comparison:
-            raw_data_lab = _compare_configured_images(lab, paper_mask, ink_mask, op.use_masks, mode, ceilab_scale, delta_e_dict, check_cancelled, progress, "CEILAB")
-            
-            lab_paper_diff_text = describe_lab_change(raw_data_lab["paper"]["change"]["avg"]/ceilab_scale)
-            if op.use_masks:
-                lab_ink_diff_text = describe_lab_change(raw_data_lab["ink"]["change"]["avg"]/ceilab_scale)
-            else:
-                lab_ink_diff_text = ["","",""]
-
-            results[ceilab_mean_heading].update(_format_configured_data(raw_data_lab, lab_paper_diff_text, lab_ink_diff_text, ("L*", "a*", "b*"), op.use_masks, ceilab_dps, "Perceptual Colour Difference (ΔE)", ceilab_de_dp))
-
-
-        # Per-pixel comparison (todo)
-        if op.per_pixel_comparison:
-            pass
-
-
+            pixels = {key: image.get_pixels("lab") for key, image in images.items()}
+            describe, delta_e_heading = describe_lab_change, "Perceptual Colour Difference (ΔE)"
+        if not op.mean_comparison:
+            continue
+        raw = _compare_configured_images(
+            pixels, paper_mask, ink_mask, op.use_masks, before_keys, after_keys,
+            scale, distance_fn, check_cancelled, progress, space,
+        )
+        paper_text = ink_text = ()
+        if compare:
+            paper_text = describe(raw["paper"]["change"]["avg"] / scale)
+            ink_text = describe(raw["ink"]["change"]["avg"] / scale) if op.use_masks else ["", "", ""]
+        results[heading].update(_format_configured_data(
+            raw, paper_text, ink_text, channels, op.use_masks, channel_dps,
+            delta_e_heading if compare else "", delta_e_dp))
     if check_cancelled is not None:
         check_cancelled()
     return results

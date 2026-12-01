@@ -1,3 +1,3 @@
-from .workflow import describe_region_change, image_analysis_b1_b2_a
+from .workflow import describe_region_change, image_analysis
 
-__all__ = ["image_analysis_b1_b2_a", "describe_region_change"]
+__all__ = ["image_analysis", "describe_region_change"]
