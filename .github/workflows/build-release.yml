@@ -28,7 +28,7 @@ jobs:
       
       - name: Build exe with PyInstaller
         run: |
-          pyinstaller --onefile --windowed --paths src main.py
+          pyinstaller main.spec
       
       - name: Create Release
         uses: softprops/action-gh-release@v1
