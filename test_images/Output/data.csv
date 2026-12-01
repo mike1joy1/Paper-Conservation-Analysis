@@ -1,0 +1,100 @@
+﻿Level 1,Level 2,Level 3,Level 4,Level 5,Value
+Overall change in sRGB colour space,(Scale,,,,0.0 to 252.0)
+Overall change in sRGB colour space,Paper,Before,Colour Average,R,151.8  (±1.0)
+Overall change in sRGB colour space,Paper,Before,Colour Average,G,129.6  (±1.3)
+Overall change in sRGB colour space,Paper,Before,Colour Average,B,115.0  (±1.5)
+Overall change in sRGB colour space,Paper,Before,Colour Standard Deviation,R,12.5  (±0.2)
+Overall change in sRGB colour space,Paper,Before,Colour Standard Deviation,G,14.5  (±0.2)
+Overall change in sRGB colour space,Paper,Before,Colour Standard Deviation,B,17.5  (±0.0)
+Overall change in sRGB colour space,Paper,After,Colour Average,R,124.7
+Overall change in sRGB colour space,Paper,After,Colour Average,G,148.9
+Overall change in sRGB colour space,Paper,After,Colour Average,B,158.3
+Overall change in sRGB colour space,Paper,After,Colour Standard Deviation,R,15.9
+Overall change in sRGB colour space,Paper,After,Colour Standard Deviation,G,14.1
+Overall change in sRGB colour space,Paper,After,Colour Standard Deviation,B,12.6
+Overall change in sRGB colour space,Paper,Change,Colour Average,R,'-27.1  (±1.0)
+Overall change in sRGB colour space,Paper,Change,Colour Average,G,'+19.2  (±1.3)
+Overall change in sRGB colour space,Paper,Change,Colour Average,B,'+43.3  (±1.5)
+Overall change in sRGB colour space,Paper,Change,Colour Standard Deviation,R,'+3.4  (±0.2)
+Overall change in sRGB colour space,Paper,Change,Colour Standard Deviation,G,'-0.3  (±0.2)
+Overall change in sRGB colour space,Paper,Change,Colour Standard Deviation,B,'-4.9  (±0.0)
+Overall change in sRGB colour space,Paper,Change,Summary,R,Moderately less red
+Overall change in sRGB colour space,Paper,Change,Summary,G,Moderately more green
+Overall change in sRGB colour space,Paper,Change,Summary,B,Significantly more blue
+Overall change in sRGB colour space,Paper,Change,Colour Difference (sRGB),sRGB Euclidean,21.7  (±0.5)
+Overall change in sRGB colour space,Paper,Change,Colour Difference (sRGB),sRGB redmean,35.4  (±0.5)
+Overall change in sRGB colour space,Ink,Before,Colour Average,R,35.5  (±1.0)
+Overall change in sRGB colour space,Ink,Before,Colour Average,G,35.3  (±1.0)
+Overall change in sRGB colour space,Ink,Before,Colour Average,B,42.6  (±1.1)
+Overall change in sRGB colour space,Ink,Before,Colour Standard Deviation,R, 8.4  (±0.0)
+Overall change in sRGB colour space,Ink,Before,Colour Standard Deviation,G, 8.7  (±0.0)
+Overall change in sRGB colour space,Ink,Before,Colour Standard Deviation,B,10.6  (±0.2)
+Overall change in sRGB colour space,Ink,After,Colour Average,R,47.6
+Overall change in sRGB colour space,Ink,After,Colour Average,G,50.0
+Overall change in sRGB colour space,Ink,After,Colour Average,B,42.3
+Overall change in sRGB colour space,Ink,After,Colour Standard Deviation,R,10.3
+Overall change in sRGB colour space,Ink,After,Colour Standard Deviation,G, 9.2
+Overall change in sRGB colour space,Ink,After,Colour Standard Deviation,B, 7.5
+Overall change in sRGB colour space,Ink,Change,Colour Average,R,'+12.1  (±1.0)
+Overall change in sRGB colour space,Ink,Change,Colour Average,G,'+14.7  (±1.0)
+Overall change in sRGB colour space,Ink,Change,Colour Average,B,'-0.3  (±1.1)
+Overall change in sRGB colour space,Ink,Change,Colour Standard Deviation,R,'+1.8  (±0.0)
+Overall change in sRGB colour space,Ink,Change,Colour Standard Deviation,G,'+0.5  (±0.0)
+Overall change in sRGB colour space,Ink,Change,Colour Standard Deviation,B,'-3.1  (±0.2)
+Overall change in sRGB colour space,Ink,Change,Summary,R,Moderately more red
+Overall change in sRGB colour space,Ink,Change,Summary,G,Moderately more green
+Overall change in sRGB colour space,Ink,Change,Summary,B,No change in blue
+Overall change in sRGB colour space,Ink,Change,Colour Difference (sRGB),sRGB Euclidean, 7.6  (±0.5)
+Overall change in sRGB colour space,Ink,Change,Colour Difference (sRGB),sRGB redmean,13.7  (±1.0)
+Overall change in CEILAB (L*a*b*) colour space,(L* Scale,,,,0.0 to 100.0)
+Overall change in CEILAB (L*a*b*) colour space,(a*b* Scale,,,,'-128.0 to 128.0)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Before,Colour Average,L*,56.4  (±0.4)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Before,Colour Average,a*, 6.2  (±0.6)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Before,Colour Average,b*,11.2  (±1.5)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Before,Colour Standard Deviation,L*, 5.5  (±0.1)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Before,Colour Standard Deviation,a*, 1.8  (±0.0)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Before,Colour Standard Deviation,b*, 3.5  (±0.1)
+Overall change in CEILAB (L*a*b*) colour space,Paper,After,Colour Average,L*,60.7
+Overall change in CEILAB (L*a*b*) colour space,Paper,After,Colour Average,a*,-6.4
+Overall change in CEILAB (L*a*b*) colour space,Paper,After,Colour Average,b*,-7.9
+Overall change in CEILAB (L*a*b*) colour space,Paper,After,Colour Standard Deviation,L*, 5.5
+Overall change in CEILAB (L*a*b*) colour space,Paper,After,Colour Standard Deviation,a*, 0.9
+Overall change in CEILAB (L*a*b*) colour space,Paper,After,Colour Standard Deviation,b*, 2.6
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Colour Average,L*,'+4.3  (±0.4)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Colour Average,a*,'-12.6  (±0.6)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Colour Average,b*,'-19.1  (±1.5)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Colour Standard Deviation,L*,'+0.0  (±0.1)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Colour Standard Deviation,a*,'-1.0  (±0.0)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Colour Standard Deviation,b*,'-0.9  (±0.1)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Summary,L*,Moderately lighter
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Summary,a*,Significantly more green
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Summary,b*,Significantly more blue
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Perceptual Colour Difference (ΔE),ΔE76  ,23.3  (±0.8)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Perceptual Colour Difference (ΔE),ΔE94  ,19.6  (±0.4)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Perceptual Colour Difference (ΔE),ΔE2000,21.3  (±0.0)
+Overall change in CEILAB (L*a*b*) colour space,Paper,Change,Perceptual Colour Difference (ΔE),ΔE CMC,40.9  (±2.9)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Before,Colour Average,L*,14.3  (±0.4)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Before,Colour Average,a*, 2.1  (±0.6)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Before,Colour Average,b*,'-4.8  (±1.4)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Before,Colour Standard Deviation,L*, 4.1  (±0.0)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Before,Colour Standard Deviation,a*, 1.9  (±0.0)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Before,Colour Standard Deviation,b*, 2.8  (±0.1)
+Overall change in CEILAB (L*a*b*) colour space,Ink,After,Colour Average,L*,20.5
+Overall change in CEILAB (L*a*b*) colour space,Ink,After,Colour Average,a*,-2.8
+Overall change in CEILAB (L*a*b*) colour space,Ink,After,Colour Average,b*, 4.6
+Overall change in CEILAB (L*a*b*) colour space,Ink,After,Colour Standard Deviation,L*, 4.3
+Overall change in CEILAB (L*a*b*) colour space,Ink,After,Colour Standard Deviation,a*, 1.6
+Overall change in CEILAB (L*a*b*) colour space,Ink,After,Colour Standard Deviation,b*, 2.4
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Colour Average,L*,'+6.2  (±0.4)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Colour Average,a*,'-4.9  (±0.6)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Colour Average,b*,'+9.4  (±1.4)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Colour Standard Deviation,L*,'+0.2  (±0.0)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Colour Standard Deviation,a*,'-0.4  (±0.0)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Colour Standard Deviation,b*,'-0.4  (±0.1)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Summary,L*,Moderately lighter
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Summary,a*,Moderately more green
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Summary,b*,Moderately more yellow
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Perceptual Colour Difference (ΔE),ΔE76  ,12.2  (±1.5)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Perceptual Colour Difference (ΔE),ΔE94  ,11.5  (±1.2)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Perceptual Colour Difference (ΔE),ΔE2000,11.3  (±1.3)
+Overall change in CEILAB (L*a*b*) colour space,Ink,Change,Perceptual Colour Difference (ΔE),ΔE CMC,18.6  (±2.2)

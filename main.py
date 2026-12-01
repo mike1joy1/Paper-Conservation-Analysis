@@ -5,9 +5,12 @@ and cropped before they reach this application, and the app focuses on the
 scientific comparison and report generation.
 """
 
+import csv
 import math
 import os
+import re
 import sys
+import tempfile
 import traceback
 from copy import copy
 from pathlib import Path
@@ -31,11 +34,14 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -49,9 +55,13 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionTab,
     QTabBar,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QToolButton,
     QTextEdit,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
     QScrollArea,
@@ -60,7 +70,7 @@ from PySide6.QtWidgets import (
 from paperdiff.image_state import analysis_options, image_data_colour, mask_to_colour_image
 from paperdiff.heatmaps import (
     CHANNEL_METRICS, HEATMAP_METRICS, HEATMAP_PALETTES,
-    calculate_heatmaps, heatmap_value_bounds, render_heatmap,
+    calculate_heatmaps, heatmap_value_bounds, render_display_heatmap,
 )
 from paperdiff.loading import load_image
 from paperdiff.stats import verdict_for_region
@@ -76,6 +86,17 @@ TAB_STATUS_STYLES: dict[str, tuple[str, bool]] = {
     "in_progress": ("#287ac2", True),
     "out_of_date": ("#d47716", True),
 }
+
+
+def _csv_cell(value):
+    text = str(value)
+    stripped = text.lstrip()
+    if text.startswith(("\t", "\r", "\n")) or (
+        stripped.startswith(("=", "+", "-", "@"))
+        and not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", stripped)
+    ):
+        return "'" + text
+    return text
 
 
 def _as_bool_mask(mask):
@@ -338,6 +359,64 @@ class MaskBatchThread(QThread):
             except Exception as exc:
                 status, detail = "error", str(exc)
             self.item_done.emit(index, total, key, status, detail)
+
+
+class HeatmapExportThread(QThread):
+    """Render and save heatmaps without blocking the interface."""
+
+    progress = Signal(int, int, str)
+
+    def __init__(self, jobs, heatmaps, masks, palette, mask_mode, mask_colour, parent=None):
+        super().__init__(parent)
+        self.jobs = jobs
+        self.heatmaps = heatmaps
+        self.masks = masks
+        self.palette = palette
+        self.mask_mode = mask_mode
+        self.mask_colour = mask_colour
+        self.cancel_requested = Event()
+        self.saved = 0
+        self.error = None
+
+    def run(self):
+        nearest_by_region = {}
+        path = None
+        try:
+            for metric, region, path, low, high, absolute in self.jobs:
+                if self.cancel_requested.is_set():
+                    break
+                self.progress.emit(self.saved, len(self.jobs), f"Exporting {metric} ({region})")
+                values = self.heatmaps[metric]
+                if absolute:
+                    values = np.abs(values)
+                mask = None
+                if self.masks is not None:
+                    paper, ink = self.masks
+                    mask = paper | ink if region == "both" else (paper if region == "paper" else ink)
+                nearest = None
+                if self.mask_mode == "Closest point" and mask is not None and np.any(mask) and not np.all(mask):
+                    if region not in nearest_by_region:
+                        nearest_by_region[region] = distance_transform_edt(
+                            ~mask, return_distances=False, return_indices=True)
+                    nearest = nearest_by_region[region]
+                image = render_display_heatmap(
+                    values, low, high, self.palette, mask, self.mask_mode, self.mask_colour, nearest)
+                if self.cancel_requested.is_set():
+                    break
+                rgb = (np.clip(image, 0.0, 1.0) * 255.0).astype("uint8")
+                temporary_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".png", delete=False) as temporary:
+                        temporary_path = Path(temporary.name)
+                        Image.fromarray(rgb).save(temporary, format="PNG")
+                    os.replace(temporary_path, path)
+                finally:
+                    if temporary_path is not None:
+                        temporary_path.unlink(missing_ok=True)
+                self.saved += 1
+                self.progress.emit(self.saved, len(self.jobs), f"Exporting {metric} ({region})")
+        except Exception:
+            self.error = f"Unable to export {path}:\n{traceback.format_exc()}"
 
 
 class ZoomableLabel(QLabel):
@@ -1034,6 +1113,9 @@ class MainWindow(QMainWindow):
         self._close_after_mask_batch = False
         self._analysis_thread = None
         self._close_after_analysis = False
+        self._heatmap_export_thread = None
+        self._close_after_heatmap_export = False
+        self._analysis_result = None
         self._progress_thread = None
         self._progress_cancel = None
         self._alignment_tab_visited = False
@@ -1203,6 +1285,10 @@ class MainWindow(QMainWindow):
             return "normal map analysis is not yet available"
         if hasattr(self, 'auto_align_button') and widget is self.auto_align_button:
             return "automatic alignment is not yet available"
+        if hasattr(self, "export_csv_button") and widget is self.export_csv_button:
+            return "run analysis to create a report"
+        if hasattr(self, "export_heatmaps_button") and widget is self.export_heatmaps_button:
+            return "heatmap export is in progress" if self._heatmap_export_thread else "run per-pixel analysis first"
         if self._loading_thread is not None:
             return "image loading is in progress"
         if self._analysis_thread is not None:
@@ -1367,6 +1453,13 @@ class MainWindow(QMainWindow):
             if self._progress_thread is self._mask_thread:
                 self.unified_progress_label.setText("Mask processing is finishing; the window will close when it is done.")
             self.mask_progress_label.setText("Mask processing is finishing; the window will close when it is done.")
+            event.ignore()
+            return
+        if self._heatmap_export_thread is not None:
+            self._close_after_heatmap_export = True
+            self._heatmap_export_thread.cancel_requested.set()
+            if self._progress_thread is self._heatmap_export_thread:
+                self.unified_progress_label.setText("Heatmap export is finishing; the window will close when it is done.")
             event.ignore()
             return
         super().closeEvent(event)
@@ -1582,6 +1675,7 @@ class MainWindow(QMainWindow):
         """Disable everything downstream of image loading until a complete set is loaded."""
         self.analyze_button.setEnabled(False)
         self.report.clear()
+        self._analysis_result = None
         self._set_heatmap_results({}, None)
         for tab in (self.mask_tab, self.check_alignment_tab, self.analysis_options_tab, self.image_results_tab):
             self._set_tab_content_enabled(tab, False)
@@ -1618,6 +1712,7 @@ class MainWindow(QMainWindow):
         self._sync_mask_cards()
         self._rebuild_alignment_buttons()
         self.report.clear()
+        self._analysis_result = None
         self._set_heatmap_results({}, None)
         for tab in (self.image_results_tab,):
             self._set_tab_content_enabled(tab, False)
@@ -3548,8 +3643,295 @@ class MainWindow(QMainWindow):
         self.analyze_button.setToolTip("Run the selected analysis on the loaded images.")
         self.analyze_button.clicked.connect(self.analyze_images)
         actions.addWidget(self.analyze_button)
+        self.export_csv_button = QPushButton("Export CSV")
+        self.export_csv_button.setToolTip("Choose report fields and export them to a CSV file.")
+        self.export_csv_button.setEnabled(False)
+        self.export_csv_button.clicked.connect(self._export_analysis_csv)
+        actions.addWidget(self.export_csv_button)
         self._refresh_analysis_options_state()
         return page
+
+    def _update_export_actions(self):
+        self.export_csv_button.setEnabled(self._analysis_result is not None)
+        self.export_heatmaps_button.setEnabled(bool(self.heatmaps) and self._heatmap_export_thread is None)
+        if hasattr(self, "_base_control_tooltips"):
+            self._refresh_disabled_tooltips()
+
+    def _export_analysis_csv(self):
+        if self._analysis_result is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Export analysis CSV")
+        dialog.resize(600, 550)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Select report fields to export:"))
+        tree = QTreeWidget()
+        tree.setHeaderLabels(["Report fields"])
+        layout.addWidget(tree, 1)
+        leaves = []
+
+        def add_fields(parent, data, path=()):
+            for name, value in data.items():
+                item = QTreeWidgetItem(parent, [str(name)])
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                field_path = path + (str(name),)
+                if isinstance(value, dict) and value:
+                    item.setFlags(item.flags() | Qt.ItemIsAutoTristate)
+                    add_fields(item, value, field_path)
+                else:
+                    leaves.append((item, field_path, value))
+                item.setCheckState(0, Qt.Checked)
+
+        add_fields(tree, self._analysis_result)
+        tree.expandToDepth(1)
+        path_row = QHBoxLayout()
+        path_input = QLineEdit()
+        path_input.setPlaceholderText("CSV file path")
+        browse = QPushButton("Browse…")
+
+        def choose_path():
+            path, _ = QFileDialog.getSaveFileName(
+                dialog, "Export analysis CSV", path_input.text(), "CSV files (*.csv)",
+                options=QFileDialog.Option.DontConfirmOverwrite,
+            )
+            if path:
+                path_input.setText(path)
+
+        browse.clicked.connect(choose_path)
+        path_row.addWidget(path_input, 1)
+        path_row.addWidget(browse)
+        layout.addLayout(path_row)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        selection = {}
+
+        def accept_export():
+            rows = [(path, value) for item, path, value in leaves if item.checkState(0) == Qt.Checked]
+            if not rows:
+                QMessageBox.warning(dialog, "Nothing selected", "Select at least one report field.")
+                return
+            text = path_input.text().strip()
+            if not text or "\x00" in text:
+                QMessageBox.warning(dialog, "Missing file", "Choose a CSV file path.")
+                return
+            path = Path(text)
+            if not path.name or path.is_dir():
+                QMessageBox.warning(dialog, "Invalid file", "Choose a CSV file in an existing folder.")
+                return
+            if not path.suffix:
+                path = path.with_suffix(".csv")
+            if path.suffix.lower() != ".csv" or not path.parent.is_dir():
+                QMessageBox.warning(dialog, "Invalid file", "Choose a CSV file in an existing folder.")
+                return
+            if path.exists() and QMessageBox.question(
+                dialog, "Overwrite CSV?", f"{path} already exists. Replace it?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+            selection.update(path=path, rows=rows)
+            dialog.accept()
+
+        buttons.accepted.connect(accept_export)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        path, rows = selection["path"], selection["rows"]
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8-sig", newline="", dir=path.parent, suffix=".csv", delete=False
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+                writer = csv.writer(temporary)
+                depth = max(len(field_path) for field_path, _ in rows)
+                writer.writerow([f"Level {index}" for index in range(1, depth + 1)] + ["Value"])
+                for field_path, value in rows:
+                    writer.writerow([_csv_cell(part) for part in field_path]
+                                    + [""] * (depth - len(field_path)) + [_csv_cell(value)])
+            os.replace(temporary_path, path)
+        except (OSError, ValueError, csv.Error) as exc:
+            QMessageBox.critical(self, "CSV export failed", f"Unable to export {path}:\n{exc}")
+            return
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+        if self._progress_cancel is None:
+            self.unified_progress_label.setText(f"Exported report to {path}.")
+        else:
+            QMessageBox.information(self, "CSV exported", f"Exported report to {path}.")
+
+    def _export_heatmaps(self):
+        if not self.heatmaps or self._heatmap_export_thread is not None:
+            return
+        heatmaps = dict(self.heatmaps)
+        masks = self.heatmap_masks
+        use_absolute = self.heatmap_absolute_checkbox.isChecked()
+        scales = {key: dict(value) for key, value in self._heatmap_saved_scales.items()}
+        pending = set(self._heatmap_pending_endpoints)
+        defaults = {
+            metric: self._heatmap_default_values(metric, metric in CHANNEL_METRICS and use_absolute)
+            for metric in heatmaps
+        }
+        palette = [
+            np.asarray(QColor(colour).getRgb()[:3], dtype=np.float32) / 255.0
+            for colour in HEATMAP_PALETTES[self.heatmap_palette.currentText()]
+        ]
+        mask_colour = np.asarray(self.heatmap_mask_colour.getRgb()[:3], dtype=np.float32) / 255.0
+        mask_mode = self.heatmap_mask_mode.currentText()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Export heatmaps")
+        dialog.resize(720, 480)
+        layout = QVBoxLayout(dialog)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(QLabel("Folder"))
+        folder_input = QLineEdit()
+        folder_input.setPlaceholderText("Choose an existing folder")
+        folder_row.addWidget(folder_input, 1)
+        browse = QPushButton("Browse…")
+
+        def choose_folder():
+            folder = QFileDialog.getExistingDirectory(dialog, "Heatmap export folder", folder_input.text())
+            if folder:
+                folder_input.setText(folder)
+
+        browse.clicked.connect(choose_folder)
+        folder_row.addWidget(browse)
+        layout.addLayout(folder_row)
+        layout.addWidget(QLabel("Select regions and enter a PNG filename for each metric:"))
+        table = QTableWidget(len(heatmaps), 5)
+        table.setHorizontalHeaderLabels(["Metric", "Ink", "Paper", "Both", "Filename"])
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        for column in (1, 2, 3):
+            table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        table.verticalHeader().hide()
+        metrics = list(heatmaps)
+        for row, metric in enumerate(metrics):
+            name_item = QTableWidgetItem(metric)
+            name_item.setFlags(name_item.flags() & ~Qt.ItemIsEditable)
+            table.setItem(row, 0, name_item)
+            for column, region in enumerate(("ink", "paper", "both"), start=1):
+                item = QTableWidgetItem()
+                item.setFlags((item.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsEditable)
+                item.setCheckState(Qt.Checked if region == "both" else Qt.Unchecked)
+                if masks is None and region != "both":
+                    item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
+                table.setItem(row, column, item)
+            table.setItem(row, 4, QTableWidgetItem(re.sub(r'[<>:"/\\|?*]', "_", metric) + ".png"))
+        layout.addWidget(table, 1)
+        layout.addWidget(QLabel("When multiple regions are selected, their names are added to the filename."))
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        selection = {}
+
+        def accept_export():
+            folder_text = folder_input.text().strip()
+            if not folder_text or not Path(folder_text).is_dir():
+                QMessageBox.warning(dialog, "Invalid folder", "Choose an existing export folder.")
+                return
+            folder = Path(folder_text)
+            jobs = []
+            for row, metric in enumerate(metrics):
+                regions = [region for column, region in enumerate(("ink", "paper", "both"), start=1)
+                           if table.item(row, column).checkState() == Qt.Checked]
+                if not regions:
+                    continue
+                filename = table.item(row, 4).text().strip()
+                if not filename or re.search(r'[<>:"/\\|?*\x00-\x1f]', filename) or filename.endswith("."):
+                    QMessageBox.warning(dialog, "Invalid filename", f"Choose a valid filename for {metric}.")
+                    return
+                name = Path(filename)
+                if not name.suffix:
+                    name = name.with_suffix(".png")
+                if name.suffix.lower() != ".png" or name.stem.upper().split(".")[0] in (
+                    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+                    "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+                    "LPT7", "LPT8", "LPT9",
+                ):
+                    QMessageBox.warning(dialog, "Invalid filename", f"Choose a valid PNG filename for {metric}.")
+                    return
+                absolute = metric in CHANNEL_METRICS and use_absolute
+                scale_key = (metric, absolute)
+                if scale_key in pending:
+                    QMessageBox.warning(dialog, "Pending heatmap settings", "Unlock the heatmap display before exporting.")
+                    return
+                scale = scales.get(scale_key, defaults[metric])
+                low, high = scale["low"], scale["high"]
+                if low > high:
+                    QMessageBox.warning(dialog, "Invalid heatmap scale", f"Low value exceeds high value for {metric}.")
+                    return
+                for region in regions:
+                    if mask_mode == "Closest point" and masks is not None:
+                        paper, ink = masks
+                        region_mask = paper | ink if region == "both" else (paper if region == "paper" else ink)
+                        if not np.any(region_mask):
+                            QMessageBox.warning(
+                                dialog, "Empty region",
+                                f"Closest point cannot be used for {metric} ({region}) because the region is empty.",
+                            )
+                            return
+                    target = name if len(regions) == 1 else name.with_name(f"{name.stem}_{region}{name.suffix}")
+                    jobs.append((metric, region, folder / target, low, high, absolute))
+            if not jobs:
+                QMessageBox.warning(dialog, "Nothing selected", "Select at least one heatmap region.")
+                return
+            paths = [os.path.normcase(os.path.realpath(job[2])) for job in jobs]
+            if len(set(paths)) != len(paths):
+                QMessageBox.warning(dialog, "Duplicate filenames", "Choose a different filename for each exported image.")
+                return
+            existing = [str(job[2]) for job in jobs if job[2].exists()]
+            if existing and QMessageBox.question(
+                dialog, "Overwrite heatmaps?",
+                f"{len(existing)} file(s) already exist. Replace them?\n\n" + "\n".join(existing[:10]),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+            selection["jobs"] = jobs
+            dialog.accept()
+
+        buttons.accepted.connect(accept_export)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self._heatmap_export_thread = HeatmapExportThread(
+            selection["jobs"], heatmaps, masks, palette, mask_mode, mask_colour, self,
+        )
+        self._heatmap_export_thread.progress.connect(self._heatmap_export_progress)
+        self._heatmap_export_thread.finished.connect(self._heatmap_export_finished)
+        self._update_export_actions()
+        self._begin_progress(self._heatmap_export_thread, self._cancel_heatmap_export, "Starting heatmap export...")
+        self._heatmap_export_thread.start()
+
+    def _cancel_heatmap_export(self):
+        if self._heatmap_export_thread is not None:
+            self._heatmap_export_thread.cancel_requested.set()
+            if self._progress_thread is self._heatmap_export_thread:
+                self.unified_progress_label.setText("Cancelling heatmap export...")
+
+    @Slot(int, int, str)
+    def _heatmap_export_progress(self, current, total, description):
+        if self._progress_thread is self._heatmap_export_thread:
+            self.unified_progress_bar.setValue(current * 100 // total)
+            self.unified_progress_label.setText(f"{description} ({current}/{total}).")
+
+    def _heatmap_export_finished(self):
+        thread = self._heatmap_export_thread
+        self._heatmap_export_thread = None
+        self._update_export_actions()
+        if self._progress_thread is thread:
+            if thread.error:
+                self.unified_progress_label.setText("Heatmap export failed.")
+            elif thread.cancel_requested.is_set():
+                self.unified_progress_label.setText(f"Heatmap export cancelled ({thread.saved} saved).")
+            else:
+                self.unified_progress_bar.setValue(100)
+                self.unified_progress_label.setText(f"Heatmap export complete ({thread.saved} saved).")
+        self._finish_progress(thread)
+        if thread.error:
+            QMessageBox.critical(self, "Heatmap export failed", f"{thread.error}\nImages saved: {thread.saved}")
+        thread.deleteLater()
+        if self._close_after_heatmap_export:
+            self.close()
 
     def _update_heatmap_metrics(self):
         self.analysis_options.heatmap_metrics = tuple(
@@ -3577,7 +3959,12 @@ class MainWindow(QMainWindow):
     def _create_image_results_tab(self):
         """Create the per-pixel heatmap viewer."""
         page = QWidget()
-        layout, _actions, content = self._split_tab(page)
+        layout, actions, content = self._split_tab(page)
+        self.export_heatmaps_button = QPushButton("Export heatmaps")
+        self.export_heatmaps_button.setToolTip("Choose heatmaps and regions to export as PNG images.")
+        self.export_heatmaps_button.setEnabled(False)
+        self.export_heatmaps_button.clicked.connect(self._export_heatmaps)
+        actions.addWidget(self.export_heatmaps_button)
         settings, settings_layout = self._make_settings_group("Heatmap settings")
 
         self._heatmap_display_locked = False
@@ -3754,6 +4141,7 @@ class MainWindow(QMainWindow):
                 self._heatmap_fit_pending = True
             else:
                 self._reset_heatmap_zoom()
+        self._update_export_actions()
 
     def _select_heatmap(self, metric):
         self.current_heatmap = metric
@@ -3824,20 +4212,8 @@ class MainWindow(QMainWindow):
         )
         for button in self._heatmap_image_buttons:
             button.setEnabled(data_range is not None or range_key not in self._heatmap_image_ranges)
-        absolute = scale_key[1]
         self._heatmap_bounds = self._heatmap_bounds_for(scale_key, data_range)
-        if self.current_heatmap in CHANNEL_METRICS:
-            if self.current_heatmap in ("R", "G", "B"):
-                high = abs(self._heatmap_options.srgb_scale) * 0.1
-            elif self.current_heatmap == "L*":
-                high = abs(self._heatmap_options.ceilab_l_scale) * 0.1
-            else:
-                high = abs(self._heatmap_options.ceilab_ab_scale) * 0.1
-            low = 0.0 if absolute else -high
-        else:
-            low = 0.0
-            high = 20.0 if self.current_heatmap.startswith("sRGB") else 10.0
-        self._heatmap_scale_defaults = {"low": round(low, 2), "high": round(high, 2)}
+        self._heatmap_scale_defaults = self._heatmap_default_values(*scale_key)
         saved = self._heatmap_saved_scales.get(scale_key, self._heatmap_scale_defaults)
         self._heatmap_bounds = (
             min(self._heatmap_bounds[0], saved["low"], saved["high"]),
@@ -3847,6 +4223,20 @@ class MainWindow(QMainWindow):
         self._set_heatmap_scale_value("high", saved["high"], display=False)
         self._show_pending_heatmap_endpoints()
         self._display_heatmap()
+
+    def _heatmap_default_values(self, metric, absolute):
+        if metric in CHANNEL_METRICS:
+            if metric in ("R", "G", "B"):
+                high = abs(self._heatmap_options.srgb_scale) * 0.1
+            elif metric == "L*":
+                high = abs(self._heatmap_options.ceilab_l_scale) * 0.1
+            else:
+                high = abs(self._heatmap_options.ceilab_ab_scale) * 0.1
+            low = 0.0 if absolute else -high
+        else:
+            low = 0.0
+            high = 20.0 if metric.startswith("sRGB") else 10.0
+        return {"low": round(low, 2), "high": round(high, 2)}
 
     def _heatmap_scale_key(self):
         absolute = self.current_heatmap in CHANNEL_METRICS and self.heatmap_absolute_checkbox.isChecked()
@@ -4007,27 +4397,21 @@ class MainWindow(QMainWindow):
         colours = HEATMAP_PALETTES[self.heatmap_palette.currentText()]
         rgb = [np.array(QColor(colour).getRgb()[:3], dtype=np.float32) / 255.0 for colour in colours]
         values, mask = self._heatmap_values_and_mask()
-        if start == end:
-            values = np.full_like(values, 0.5)
-            start, end = 0.0, 1.0
-        image = render_heatmap(values, start, end, rgb[0], rgb[-1], palette=rgb)
-        if mask is not None and not np.all(mask):
-            mode = self.heatmap_mask_mode.currentText()
-            if mode == "Closest point":
-                if not np.any(mask):
-                    self.heatmap_preview.clear()
-                    self.heatmap_preview.setText("Closest point unavailable: the selected region is empty.")
-                    return
-                region = self._heatmap_region()
-                if region not in self._heatmap_closest_indices:
-                    self._heatmap_closest_indices[region] = distance_transform_edt(
-                        ~mask, return_distances=False, return_indices=True)
-                nearest = self._heatmap_closest_indices[region]
-                image[~mask] = image[nearest[0][~mask], nearest[1][~mask]]
-            elif mode == "Manual colour":
-                image[~mask] = np.asarray(self.heatmap_mask_colour.getRgb()[:3], dtype=np.float32) / 255.0
-            else:
-                image[~mask] = rgb[0]
+        mode = self.heatmap_mask_mode.currentText()
+        nearest = None
+        if mode == "Closest point" and mask is not None and np.any(mask) and not np.all(mask):
+            region = self._heatmap_region()
+            if region not in self._heatmap_closest_indices:
+                self._heatmap_closest_indices[region] = distance_transform_edt(
+                    ~mask, return_distances=False, return_indices=True)
+            nearest = self._heatmap_closest_indices[region]
+        mask_colour = np.asarray(self.heatmap_mask_colour.getRgb()[:3], dtype=np.float32) / 255.0
+        try:
+            image = render_display_heatmap(values, start, end, rgb, mask, mode, mask_colour, nearest)
+        except ValueError as exc:
+            self.heatmap_preview.clear()
+            self.heatmap_preview.setText(str(exc))
+            return
         self._preview_from_array(self.heatmap_preview, image)
         region_stats = self.heatmap_statistics.get(self._heatmap_region(), {})
         if region_stats is None:
@@ -4147,6 +4531,8 @@ class MainWindow(QMainWindow):
             summary_lines = self.dict_to_string(thread.result, indent=" "*4, section_break="\n"+("-" * 64)+"\n")
             self._set_heatmap_results(thread.heatmaps, thread.heatmap_masks, thread.options, thread.heatmap_statistics)
             self.report.setPlainText(summary_lines + "\n")
+            self._analysis_result = thread.result
+            self._update_export_actions()
             self._analysis_snapshot = thread.options.to_dict()
             self._analysis_mask_revision = self._analysis_started_mask_revision
             if not thread.after_images:

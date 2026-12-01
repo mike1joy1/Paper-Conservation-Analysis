@@ -1,6 +1,7 @@
 """Per-pixel comparisons and heatmap rendering."""
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt
 from skimage.color import deltaE_ciede94, deltaE_ciede2000, deltaE_cmc
 
 
@@ -121,4 +122,29 @@ def render_heatmap(values, start, end, start_colour, end_colour, mask=None, *, p
         image = stops[index] + weight * (stops[index + 1] - stops[index])
     if mask is not None:
         image[~np.asarray(mask, dtype=bool)] = 0.5
+    return image
+
+
+def render_display_heatmap(values, start, end, palette, mask, mask_mode, mask_colour, nearest_indices=None):
+    """Render the same scale and excluded-pixel mode used by the heatmap viewer."""
+    if start > end:
+        raise ValueError("Low value must not exceed high value.")
+    if start == end:
+        values = np.full_like(values, 0.5)
+        start, end = 0.0, 1.0
+    image = render_heatmap(values, start, end, palette[0], palette[-1], palette=palette)
+    if mask is None or np.all(mask):
+        return image
+    if mask_mode == "Closest point":
+        if not np.any(mask):
+            raise ValueError("Closest point unavailable: the selected region is empty.")
+        if nearest_indices is None:
+            nearest_indices = distance_transform_edt(~mask, return_distances=False, return_indices=True)
+        image[~mask] = image[nearest_indices[0][~mask], nearest_indices[1][~mask]]
+    elif mask_mode == "Manual colour":
+        image[~mask] = mask_colour
+    elif mask_mode == "Scale minimum":
+        image[~mask] = palette[0]
+    else:
+        raise ValueError(f"Unknown heatmap mask mode: {mask_mode}")
     return image
