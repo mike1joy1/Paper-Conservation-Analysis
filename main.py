@@ -90,7 +90,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
 )
 
-from paperdiff.image_state import analysis_options, image_data_colour, mask_to_colour_image
+from paperdiff.image_state import AnalysisMode, analysis_options, image_data_colour, mask_to_colour_image
 from paperdiff.heatmaps import (
     CHANNEL_METRICS, HEATMAP_METRICS, HEATMAP_PALETTES,
     calculate_heatmaps, heatmap_value_bounds, render_display_heatmap,
@@ -1416,6 +1416,7 @@ class MainWindow(QMainWindow):
         # before they are opened in this app.
         self.images = {}  # {image_id: image_data_colour} for the loaded images only
         self.analysis_options = analysis_options()
+        self.analysis_mode = AnalysisMode.COLOR_IMAGES  # Current analysis mode
         self.current_alignment_view = None
         self.alignment_display_mode = "original"
         self.mask_overlay_colour = QColor("blue")
@@ -2406,6 +2407,22 @@ class MainWindow(QMainWindow):
         layout, actions, content = self._split_tab(page)
 
         # Left panel controls
+        # Analysis mode selection (top)
+        mode_group, mode_layout = self._make_settings_group("Analysis Mode")
+        self.analysis_mode_buttons = {}
+        self.color_images_radio = QRadioButton("Color Images")
+        self.color_images_radio.setChecked(True)
+        self.color_images_radio.setToolTip("Compare color information and luminance between scans")
+        self.color_images_radio.toggled.connect(self._on_analysis_mode_changed)
+        self.analysis_mode_buttons[AnalysisMode.COLOR_IMAGES] = self.color_images_radio
+        mode_layout.addWidget(self.color_images_radio)
+        
+        self.normal_maps_radio = QRadioButton("Normal Maps")
+        self.normal_maps_radio.setToolTip("Compare surface topography (roughness, tilt, curvature)")
+        self.normal_maps_radio.toggled.connect(self._on_analysis_mode_changed)
+        self.analysis_mode_buttons[AnalysisMode.NORMAL_MAPS] = self.normal_maps_radio
+        mode_layout.addWidget(self.normal_maps_radio)
+        
         file_group, file_layout = self._make_settings_group("Load images")
         self._add_options_heading(file_layout, "Add / remove images")
         self.upload_button = QPushButton("Upload images")
@@ -2422,7 +2439,9 @@ class MainWindow(QMainWindow):
         self.remove_unloaded_button.setEnabled(False)
         self.remove_unloaded_button.clicked.connect(self._remove_unloaded_images)
         file_layout.addLayout(self._button_row(self.remove_unselected_button, self.remove_unloaded_button))
+        
         settings_scroll, settings_column = self._make_settings_scroll()
+        settings_column.addWidget(mode_group)
         settings_column.addWidget(file_group)
         layout.addWidget(settings_scroll, 1)
         
@@ -2444,8 +2463,35 @@ class MainWindow(QMainWindow):
         content.setContentsMargins(0, 0, 0, 0)
         content.addWidget(self.image_cards_area)
 
-
         return page
+    
+    def _on_analysis_mode_changed(self):
+        """Handle analysis mode selection (Color Images vs Normal Maps)."""
+        sender = self.sender()
+        if not sender.isChecked():
+            return
+        
+        # Update mode
+        if sender is self.color_images_radio:
+            new_mode = AnalysisMode.COLOR_IMAGES
+        elif sender is self.normal_maps_radio:
+            new_mode = AnalysisMode.NORMAL_MAPS
+        else:
+            return
+        
+        # Only process if mode actually changed
+        if self.analysis_mode == new_mode:
+            return
+        
+        self.analysis_mode = new_mode
+        self.analysis_options.analysis_mode = new_mode
+        
+        # Reset downstream analysis when mode changes
+        self._invalidate_analysis()
+        
+        # Update UI for the new mode
+        self._refresh_disabled_tooltips()
+        self._refresh_tab_statuses()
     
     def _on_upload_images_clicked(self):
         """Open file dialog to select multiple images."""

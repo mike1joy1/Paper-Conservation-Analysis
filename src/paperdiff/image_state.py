@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from enum import Enum
 
 import numpy as np
 from PIL import Image
@@ -10,7 +11,13 @@ from scipy.ndimage import binary_erosion
 from .loading import load_image
 from .heatmaps import HEATMAP_METRICS
 
-__all__ = ["analysis_options", "image_data_colour", "mask_to_colour_image"]
+__all__ = ["AnalysisMode", "analysis_options", "image_data_colour", "mask_to_colour_image"]
+
+
+class AnalysisMode(Enum):
+    """Enumeration of supported analysis modes."""
+    COLOR_IMAGES = "color_images"
+    NORMAL_MAPS = "normal_maps"
 
 
 def mask_to_colour_image(paper_mask: np.ndarray, ink_mask: np.ndarray) -> np.ndarray:
@@ -37,14 +44,29 @@ class analysis_options:
 
     def __init__(self):
         """Initialise analysis settings and combined-mask state."""
+        # Analysis mode selection
+        self.analysis_mode = AnalysisMode.COLOR_IMAGES
+        
         self.show_analysis_options = False
         self.show_image_data = False
         
+        # Color image analysis settings
         self.rgb_comparison = True
         self.lab_comparison = True
         self.srgb_scale = 255.0
         self.ceilab_l_scale = 100.0
         self.ceilab_ab_scale = 128.0
+        
+        # Normal map analysis settings
+        self.roughness_enabled = True
+        self.roughness_window_size = 9
+        self.macro_tilt_enabled = True
+        self.macro_tilt_sigma = 25.0
+        self.curvature_enabled = True
+        self.angular_deviation_enabled = False
+        self.angular_deviation_blur_sigma = 0.0
+        
+        # Common settings
         self.use_masks = True
         self.intersection_mask = True
         self.images_aligned = False
@@ -122,6 +144,8 @@ class image_data_colour:
             "paper": QColor("white"),
             "ink": QColor("black"),
         }
+        # Normal map specific attributes
+        self.invert_y = False  # DirectX vs OpenGL convention
         self._reset_masks_to_full()
 
     def __str__(self) -> str:
