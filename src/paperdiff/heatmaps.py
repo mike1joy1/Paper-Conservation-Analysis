@@ -41,8 +41,12 @@ def heatmap_value_bounds(metric, options, absolute=False):
     return 0.0, float(maxima[metric])
 
 
-def calculate_heatmaps(before_images, after_images, options, progress=None, check_cancelled=None):
-    """Compare the per-pixel mean of each side in the selected colour spaces."""
+def calculate_heatmaps(before_images, after_images, options, progress=None, check_cancelled=None, channel_values=None):
+    """Compare the per-pixel mean of each side in the selected colour spaces.
+
+    If channel_values is a dict it is filled with (before, after) arrays for each channel metric,
+    scaled like the channel heatmaps.
+    """
     if not before_images or not after_images:
         raise ValueError("Per-pixel comparison requires before and after images.")
     selected = tuple(options.heatmap_metrics)
@@ -101,6 +105,11 @@ def calculate_heatmaps(before_images, after_images, options, progress=None, chec
                     options.ceilab_l_scale / 100 if index == 0 else options.ceilab_ab_scale / 128
                 )
                 values = change[..., index] * scale
+                if channel_values is not None:
+                    channel_values[metric] = (
+                        np.asarray(before[..., index] * scale, dtype=np.float32),
+                        np.asarray(after[..., index] * scale, dtype=np.float32),
+                    )
             results[metric] = np.asarray(values, dtype=np.float32)
     return {metric: results[metric] for metric in HEATMAP_METRICS if metric in results}
 

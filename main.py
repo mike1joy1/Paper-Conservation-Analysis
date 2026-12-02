@@ -27,9 +27,10 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QSize, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QSize, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFontDatabase
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QColorDialog,
@@ -55,6 +56,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpacerItem,
+    QSpinBox,
     QStyle,
     QStyleOptionTab,
     QTabBar,
@@ -93,6 +95,14 @@ TAB_STATUS_STYLES: dict[str, tuple[str, bool]] = {
     "out_of_date": ("#d47716", True),
 }
 
+TAB_STATUS_STYLES_GRAY: dict[str, tuple[str, bool]] = {
+    "unavailable": ("#808080A0", False),
+    "incomplete":  ("#d47716A0", False),
+    "skipped":     ("#2e9e44A0", False),
+    "complete":    ("#2e9e44A0", True),
+    "in_progress": ("#287ac2A0", True),
+    "out_of_date": ("#d47716A0", True),
+}
 
 def _csv_cell(value):
     text = str(value)
@@ -264,6 +274,7 @@ class AnalysisThread(QThread):
         self.image_rows = []
         self.heatmaps = {}
         self.heatmap_masks = None
+        self.heatmap_channels = {}
         self.heatmap_statistics = {}
         self.error = None
         self.cancel_requested = Event()
@@ -312,6 +323,7 @@ class AnalysisThread(QThread):
                 self.heatmaps = calculate_heatmaps(
                     self.before_images, self.after_images, self.options,
                     progress=self._start_task, check_cancelled=self._check_cancelled,
+                    channel_values=self.heatmap_channels,
                 )
                 if self.options.use_masks and any(
                     any(image.masks_exists.values()) for image in self.images.values()
@@ -691,6 +703,12 @@ class ZoomableLabel(QLabel):
 class HeatmapPreview(ZoomableLabel):
     """A zoomable heatmap with statistics fixed over the viewport."""
 
+    point_placed = Signal(int, int)
+    cursor_moved = Signal(object)
+    point_selected = Signal(int)
+    point_moved = Signal(int, int, int)
+    delete_requested = Signal(int)
+
     def __init__(self):
         super().__init__("No per-pixel heatmaps available.", minimum_fit_ratio=0.05, free_pan=True)
         self.statistics_label = QLabel()
@@ -725,7 +743,170 @@ class HeatmapPreview(ZoomableLabel):
         overlay.setContentsMargins(8, 8, 8, 8)
         overlay.addLayout(lock_row)
         overlay.addStretch()
-        overlay.addWidget(self.statistics_label, alignment=Qt.AlignRight | Qt.AlignBottom)
+        self.cursor_label = QLabel()
+        self.cursor_label.setTextFormat(Qt.PlainText)
+        self.cursor_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.cursor_label.setStyleSheet(
+            "background: rgba(0, 0, 0, 190); color: white; border: none; padding: 2px 6px;"
+        )
+        self.cursor_label.hide()
+        bottom_row = QHBoxLayout()
+        bottom_row.addWidget(self.cursor_label, alignment=Qt.AlignLeft | Qt.AlignBottom)
+        bottom_row.addStretch()
+        bottom_row.addWidget(self.statistics_label, alignment=Qt.AlignRight | Qt.AlignBottom)
+        overlay.addLayout(bottom_row)
+        self.points = []
+        self.placing = False
+        self.placing_radius = 10
+        self._hover_position = None
+        self.selected = None
+        self._drag_index = None
+        self._drag_offset = (0, 0)
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.setMouseTracking(True)
+
+    def set_points(self, points, selected=None):
+        """Set the (x, y, radius) points, in image pixels, drawn over the heatmap."""
+        self.points = list(points)
+        self.selected = selected
+        self.update()
+
+    def set_placing(self, placing):
+        """Make the next left click place a point instead of acting as a normal click."""
+        self.placing = placing
+        self.setCursor(Qt.CrossCursor if placing else Qt.ArrowCursor)
+        self.update()
+
+    def set_placing_radius(self, radius):
+        """Set the radius of the circle previewed under the cursor while placing a point."""
+        self.placing_radius = radius
+        self.update()
+
+    def _image_scale(self):
+        """Return the on-screen size of one image pixel, matching how the image is drawn."""
+        width, height = self._base_pixmap.width(), self._base_pixmap.height()
+        return max(1, int(width * self._zoom_factor)) / width, max(1, int(height * self._zoom_factor)) / height
+
+    def _image_position(self, position):
+        """Return the image pixel under a widget position, or None when outside the image."""
+        if self._base_pixmap.isNull():
+            return None
+        scale_x, scale_y = self._image_scale()
+        x = math.floor((position.x() - self._pan_x) / scale_x)
+        y = math.floor((position.y() - self._pan_y) / scale_y)
+        if 0 <= x < self._base_pixmap.width() and 0 <= y < self._base_pixmap.height():
+            return x, y
+        return None
+
+    def _point_at(self, position):
+        """Return the index of the point under a widget position (nearest centre wins), or None."""
+        scale_x, scale_y = self._image_scale()
+        best, best_distance = None, None
+        for index, (x, y, radius) in enumerate(self.points):
+            dx = position.x() - (self._pan_x + (x + 0.5) * scale_x)
+            dy = position.y() - (self._pan_y + (y + 0.5) * scale_y)
+            distance = math.hypot(dx, dy)
+            if distance <= max(8.0, radius * scale_x) and (best is None or distance < best_distance):
+                best, best_distance = index, distance
+        return best
+
+    def _clamped_image_position(self, position):
+        """Return the image pixel nearest a widget position, clamped to the image."""
+        scale_x, scale_y = self._image_scale()
+        x = math.floor((position.x() - self._pan_x) / scale_x)
+        y = math.floor((position.y() - self._pan_y) / scale_y)
+        return (
+            min(max(x, 0), self._base_pixmap.width() - 1),
+            min(max(y, 0), self._base_pixmap.height() - 1),
+        )
+
+    def mousePressEvent(self, event):
+        if self.placing and event.button() == Qt.LeftButton:
+            position = self._image_position(event.position())
+            if position is not None:
+                self.point_placed.emit(*position)
+            event.accept()
+            return
+        if event.button() == Qt.LeftButton and not self._base_pixmap.isNull():
+            self.setFocus()
+            index = self._point_at(event.position())
+            self.point_selected.emit(-1 if index is None else index)
+            if index is not None:
+                px, py = self._clamped_image_position(event.position())
+                self._drag_index = index
+                self._drag_offset = (self.points[index][0] - px, self.points[index][1] - py)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        if self._drag_index is not None:
+            px, py = self._clamped_image_position(event.position())
+            x = min(max(px + self._drag_offset[0], 0), self._base_pixmap.width() - 1)
+            y = min(max(py + self._drag_offset[1], 0), self._base_pixmap.height() - 1)
+            self.point_moved.emit(self._drag_index, x, y)
+        self._hover_position = self._image_position(event.position())
+        self.cursor_moved.emit(self._hover_position)
+        if self.placing:
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag_index is not None:
+            self._drag_index = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.selected is not None:
+            self.delete_requested.emit(self.selected)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def wheelEvent(self, event):
+        super().wheelEvent(event)
+        self._hover_position = self._image_position(event.position())
+        self.cursor_moved.emit(self._hover_position)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._hover_position = None
+        self.cursor_moved.emit(None)
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._base_pixmap.isNull():
+            return
+        preview = []
+        if self.placing and self._hover_position is not None:
+            preview.append((*self._hover_position, self.placing_radius))
+        if not self.points and not preview:
+            return
+        scale_x, scale_y = self._image_scale()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(Qt.NoBrush)
+        for index, (x, y, radius) in enumerate([*self.points, *preview], start=1):
+            is_preview = index > len(self.points)
+            centre = QPointF(self._pan_x + (x + 0.5) * scale_x, self._pan_y + (y + 0.5) * scale_y)
+            is_selected = not is_preview and index - 1 == self.selected
+            outline = ((Qt.black, 4), (QColor("#ffb000"), 2)) if is_selected else ((Qt.black, 3), (Qt.white, 1))
+            for colour, width in outline:
+                painter.setPen(QPen(colour, width, Qt.DashLine if is_preview else Qt.SolidLine))
+                if radius > 0:
+                    painter.drawEllipse(centre, (radius + 0.5) * scale_x, (radius + 0.5) * scale_y)
+                if not is_preview:
+                    painter.drawLine(centre + QPointF(-4, 0), centre + QPointF(4, 0))
+                    painter.drawLine(centre + QPointF(0, -4), centre + QPointF(0, 4))
+            if not is_preview:
+                painter.setPen(Qt.black)
+                painter.drawText(centre + QPointF(7, -5), str(index))
+                painter.setPen(Qt.white)
+                painter.drawText(centre + QPointF(6, -6), str(index))
+        painter.end()
 
     @staticmethod
     def _overlay_point_size():
@@ -735,6 +916,7 @@ class HeatmapPreview(ZoomableLabel):
 
     def clear(self):
         self.statistics_label.hide()
+        self.cursor_label.hide()
         super().clear()
 
 
@@ -1108,18 +1290,22 @@ class TabStatusIndicator(QWidget):
     def __init__(self):
         super().__init__()
         self._state = "unavailable"
+        self._greyed = False
         self.setFixedSize(14, 14)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
 
-    def set_status(self, state, description):
+    def set_status(self, state, description, greyed=False):
         self.setAccessibleName(description)
-        if self._state != state:
+        if (self._state, self._greyed) != (state, greyed):
             self._state = state
+            self._greyed = greyed
             self.update()
 
     def paintEvent(self, event):
-        colour_name, filled = TAB_STATUS_STYLES[self._state]
-        colour = QColor(colour_name)
+        colour_name, filled = (TAB_STATUS_STYLES_GRAY if self._greyed else TAB_STATUS_STYLES)[self._state]
+        colour = QColor(colour_name[:7])
+        if len(colour_name) == 9:
+            colour.setAlpha(int(colour_name[7:], 16))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         pen = QPen(colour)
@@ -1230,6 +1416,7 @@ class MainWindow(QMainWindow):
         self._mask_revision = 0
         self._analysis_mask_revision = 0
         self.heatmaps = {}
+        self.heatmap_channels = {}
         self.heatmap_masks = None
         self.current_heatmap = None
         self._heatmap_options = copy(self.analysis_options)
@@ -1369,11 +1556,33 @@ class MainWindow(QMainWindow):
             self.cancel_progress_button.hide()
             self.unified_progress_bar.hide()
 
-    def _set_tab_content_enabled(self, tab, enabled):
-        """Enable a tab's contents without disabling its navigation header."""
-        tab.setEnabled(enabled)
+    def _set_tab_content_enabled(self, tab, enabled, suspended=False):
+        """Enable a tab's contents without disabling its navigation header or its settings scroll bars.
+
+        A suspended tab is only disabled while a task runs, so its status is shown greyed rather than unavailable.
+        """
+        suspended = suspended and not enabled and self._tab_content_enabled(tab)
+        tab.setProperty("contentEnabled", enabled)
+        tab.setProperty("contentSuspended", suspended)
+        self._apply_content_enabled(tab, enabled)
         if enabled and tab is self.check_alignment_tab and self.tab_widget.currentWidget() is tab:
             self._on_tab_changed(self.tab_widget.currentIndex())
+
+    @staticmethod
+    def _tab_content_enabled(tab):
+        return tab.property("contentEnabled") is not False
+
+    def _apply_content_enabled(self, widget, enabled):
+        """Disable the widgets under a tab, leaving each settings scroll area itself live so it can still scroll."""
+        for child in widget.children():
+            if not isinstance(child, QWidget):
+                continue
+            if child.objectName() == "settingsScrollArea":
+                child.widget().setEnabled(enabled)
+            elif child.findChild(QScrollArea, "settingsScrollArea") is not None:
+                self._apply_content_enabled(child, enabled)
+            else:
+                child.setEnabled(enabled)
 
     def _disabled_tab_reason(self, tab):
         """Describe why a workflow tab is unavailable."""
@@ -1381,7 +1590,7 @@ class MainWindow(QMainWindow):
             return "image loading is in progress"
         if self._analysis_thread is not None:
             return "analysis is in progress"
-        if tab is self.image_results_tab and self.mask_tab.isEnabled():
+        if tab is self.image_results_tab and self._tab_content_enabled(self.mask_tab):
             return "analysis must be completed first"
         return "images must be loaded first"
 
@@ -1402,7 +1611,7 @@ class MainWindow(QMainWindow):
 
         # Check for alignment and card widgets (old system compatibility)
         for tab in self._base_tab_tooltips:
-            if tab.isAncestorOf(widget) and not tab.isEnabled():
+            if tab.isAncestorOf(widget) and not self._tab_content_enabled(tab):
                 return self._disabled_tab_reason(tab)
 
         if hasattr(self, 'load_images_button') and widget is self.load_images_button:
@@ -1472,9 +1681,10 @@ class MainWindow(QMainWindow):
         )
 
         statuses = {}
+        suspended = {tab: bool(tab.property("contentSuspended")) for tab in self._base_tab_tooltips}
         if self._loading_thread is not None:
             statuses[self.load_tab] = ("in_progress", "In progress: adding or loading images")
-        elif not self.load_tab.isEnabled():
+        elif not self._tab_content_enabled(self.load_tab) and not suspended[self.load_tab]:
             statuses[self.load_tab] = ("unavailable", "Unavailable: " + self._disabled_tab_reason(self.load_tab))
         elif self._before_ids() and selected.issubset(self.images):
             statuses[self.load_tab] = ("complete", "Complete: selected images are loaded")
@@ -1489,7 +1699,7 @@ class MainWindow(QMainWindow):
             elif (tab is self.image_results_tab and self._analysis_thread is not None
                   and self._analysis_thread.options.per_pixel_comparison):
                 statuses[tab] = ("in_progress", "In progress: generating heatmaps")
-            elif not tab.isEnabled():
+            elif not self._tab_content_enabled(tab) and not suspended[tab]:
                 statuses[tab] = ("unavailable", "Unavailable: " + self._disabled_tab_reason(tab))
             elif tab is self.mask_tab:
                 if not self.use_mask_checkbox.isChecked():
@@ -1524,7 +1734,8 @@ class MainWindow(QMainWindow):
 
         for tab, (state, status) in statuses.items():
             index = self.tab_widget.indexOf(tab)
-            self._tab_status_indicators[tab].set_status(state, status)
+            greyed = suspended[tab] and not state == "in_progress"
+            self._tab_status_indicators[tab].set_status(state, status, greyed)
             self.tab_widget.setTabToolTip(index, f"{self._base_tab_tooltips[tab]} Status: {status}.")
 
     def _refresh_disabled_tooltips(self):
@@ -1879,7 +2090,7 @@ class MainWindow(QMainWindow):
         paths = {image_id: self.loaded_images[image_id]["path"] for image_id in self._pending_ids}
 
         for index in range(1, self.tab_widget.count()):
-            self._set_tab_content_enabled(self.tab_widget.widget(index), False)
+            self._set_tab_content_enabled(self.tab_widget.widget(index), False, suspended=True)
         self._lock_load_controls()
 
         default_colours = image_data_colour("default").reference_colours
@@ -2124,7 +2335,7 @@ class MainWindow(QMainWindow):
         scroll.viewport().setAutoFillBackground(False)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         settings = QWidget()
         settings_layout = QVBoxLayout(settings)
         settings_layout.setContentsMargins(0, 0, 0, 0)
@@ -2518,7 +2729,7 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, index: int):
         """Fit the alignment image on the first visit to its tab."""
-        if self.tab_widget.widget(index) is self.check_alignment_tab and self.check_alignment_tab.isEnabled():
+        if self.tab_widget.widget(index) is self.check_alignment_tab and self._tab_content_enabled(self.check_alignment_tab):
             if not self._alignment_tab_visited:
                 self._alignment_tab_visited = True
                 self._reset_alignment_zoom()
@@ -4206,6 +4417,33 @@ class MainWindow(QMainWindow):
         self.heatmap_region_buttons["both"].setChecked(True)
         settings_scroll, settings_column = self._make_settings_scroll()
         settings_column.addWidget(settings)
+        points_group, points_layout = self._make_settings_group("Points")
+        self._heatmap_points = []
+        self._selected_heatmap_point = None
+        QApplication.instance().installEventFilter(self)
+        self._heatmap_values_cache = None
+        self._add_options_heading(points_layout, "Add new point")
+        self.heatmap_add_point_button = QPushButton("Add point")
+        self.heatmap_add_point_button.setCheckable(True)
+        self.heatmap_add_point_button.setToolTip("Click, then click the heatmap to add a point.")
+        points_layout.addWidget(self.heatmap_add_point_button)
+        self.heatmap_point_radius_label = QLabel("Radius: 10 px")
+        points_layout.addWidget(self.heatmap_point_radius_label)
+        self.heatmap_point_radius_slider = QSlider(Qt.Horizontal)
+        self.heatmap_point_radius_slider.setRange(0, 200)
+        self.heatmap_point_radius_slider.setValue(10)
+        self.heatmap_point_radius_slider.setToolTip("Radius in pixels of the next point; 0 uses just the clicked pixel.")
+        self.heatmap_point_radius_slider.valueChanged.connect(self._heatmap_point_radius_changed)
+        points_layout.addWidget(self.heatmap_point_radius_slider)
+        self._add_options_heading(points_layout, "Current points")
+        self.heatmap_no_points_label = QLabel("No points yet. Click \"Add point\" above, then click the heatmap to add one.")
+        self.heatmap_no_points_label.setWordWrap(True)
+        self.heatmap_no_points_label.setStyleSheet("color: #808080;")
+        points_layout.addWidget(self.heatmap_no_points_label)
+        self.heatmap_points_layout = QVBoxLayout()
+        self.heatmap_points_layout.setSpacing(8)
+        points_layout.addLayout(self.heatmap_points_layout)
+        settings_column.addWidget(points_group)
         layout.addWidget(settings_scroll, 1)
 
         self._add_options_heading(settings_layout, "Heatmap display")
@@ -4294,6 +4532,7 @@ class MainWindow(QMainWindow):
         self.heatmap_mask_colour_button.setEnabled(False)
 
         self.heatmap_buttons = {}
+        self._heatmap_button_extras = []
         self.heatmap_button_row = QHBoxLayout()
         self.heatmap_button_row.setContentsMargins(0, 0, 0, 0)
         self.heatmap_button_row.setAlignment(Qt.AlignLeft)
@@ -4315,10 +4554,21 @@ class MainWindow(QMainWindow):
         self.heatmap_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.heatmap_preview.setMinimumSize(200, 120)
         self.heatmap_preview.setStyleSheet("border: 1px solid #888; background: #262626;")
+        self.heatmap_add_point_button.toggled.connect(self.heatmap_preview.set_placing)
+        self.heatmap_preview.point_placed.connect(self._place_heatmap_point)
+        self.heatmap_preview.point_selected.connect(self._select_heatmap_point)
+        self.heatmap_preview.point_moved.connect(self._move_heatmap_point)
+        self.heatmap_preview.delete_requested.connect(
+            lambda index: self._remove_heatmap_point(self._heatmap_points[index])
+        )
+        self.heatmap_preview.cursor_moved.connect(self._heatmap_cursor_moved)
+        self.heatmap_preview.set_placing_radius(self.heatmap_point_radius_slider.value())
         content.addWidget(self.heatmap_preview)
         return page
 
-    def _set_heatmap_results(self, heatmaps, masks, options=None, statistics=None):
+    def _set_heatmap_results(self, heatmaps, masks, options=None, statistics=None, channels=None):
+        self._heatmap_values_cache = None
+        self.heatmap_channels = channels if channels is not None else {}
         self.current_heatmap = None
         self.heatmaps = heatmaps
         self.heatmap_masks = masks
@@ -4329,16 +4579,41 @@ class MainWindow(QMainWindow):
         self._heatmap_pending_endpoints.clear()
         self._heatmap_closest_indices.clear()
         for button in self.heatmap_buttons.values():
-            self.heatmap_button_row.removeWidget(button)
             button.deleteLater()
+        for extra in self._heatmap_button_extras:
+            extra.deleteLater()
+        self._heatmap_button_extras = []
+        while self.heatmap_button_row.count():
+            self.heatmap_button_row.takeAt(0)
         self.heatmap_buttons = {}
-        for metric in heatmaps:
-            button = QPushButton(metric)
-            button.setCheckable(True)
-            button.setToolTip(f"Show the {metric} heatmap.")
-            button.clicked.connect(lambda checked=False, value=metric: self._heatmap_button_clicked(value))
-            self.heatmap_button_row.addWidget(button)
-            self.heatmap_buttons[metric] = button
+        groups = (
+            ("Colour space:", [m for m in heatmaps if m not in CHANNEL_METRICS]),
+            ("Channel:", [m for m in heatmaps if m in CHANNEL_METRICS]),
+        )
+        first_group = True
+        for title, metrics in groups:
+            if not metrics:
+                continue
+            if not first_group:
+                separator = QFrame()
+                separator.setFrameShape(QFrame.VLine)
+                separator.setFrameShadow(QFrame.Sunken)
+                self.heatmap_button_row.addSpacing(6)
+                self.heatmap_button_row.addWidget(separator)
+                self.heatmap_button_row.addSpacing(6)
+                self._heatmap_button_extras.append(separator)
+            first_group = False
+            label = QLabel(title)
+            label.setStyleSheet("font-weight: bold;")
+            self.heatmap_button_row.addWidget(label)
+            self._heatmap_button_extras.append(label)
+            for metric in metrics:
+                button = QPushButton(metric)
+                button.setCheckable(True)
+                button.setToolTip(f"Show the {metric} heatmap.")
+                button.clicked.connect(lambda checked=False, value=metric: self._heatmap_button_clicked(value))
+                self.heatmap_button_row.addWidget(button)
+                self.heatmap_buttons[metric] = button
         for radio in self.heatmap_region_buttons.values():
             radio.setEnabled(masks is not None)
         self.heatmap_region_buttons["both"].setChecked(True)
@@ -4659,6 +4934,210 @@ class MainWindow(QMainWindow):
             text = f"Avg {stats[0]:.2f}  SD {stats[1]:.2f}"
         self.heatmap_preview.statistics_label.setText(text)
         self.heatmap_preview.statistics_label.show()
+        self._refresh_heatmap_points()
+
+    def _cached_heatmap_values_and_mask(self):
+        """Return the displayed values and region mask, cached so cursor tracking stays responsive."""
+        if self.current_heatmap not in self.heatmaps:
+            return None, None
+        key = (self.current_heatmap, self.heatmap_absolute_checkbox.isChecked(), self._heatmap_region())
+        cache = self._heatmap_values_cache
+        if cache is None or cache[0] != key:
+            cache = self._heatmap_values_cache = (key, *self._heatmap_values_and_mask())
+        return cache[1], cache[2]
+
+    def _heatmap_cursor_moved(self, position):
+        label = self.heatmap_preview.cursor_label
+        values, mask = self._cached_heatmap_values_and_mask()
+        if position is None or values is None:
+            label.hide()
+            return
+        x, y = position
+        if mask is not None and not mask[y, x]:
+            value_text = "masked"
+        else:
+            value_text = f"{values[y, x]:.2f}"
+        label.setText(f"x: {x}  y: {y}  value: {value_text}")
+        label.show()
+
+    def _heatmap_point_value(self, point, values, mask):
+        """Average the unmasked pixels within the point's radius."""
+        x, y, radius = point["x"], point["y"], point["r"]
+        top, left = max(0, y - radius), max(0, x - radius)
+        window = values[top:y + radius + 1, left:x + radius + 1]
+        rows, columns = np.ogrid[top:top + window.shape[0], left:left + window.shape[1]]
+        inside = (rows - y) ** 2 + (columns - x) ** 2 <= radius ** 2
+        if mask is not None:
+            inside &= mask[top:top + window.shape[0], left:left + window.shape[1]]
+        included = window[inside]
+        included = included[np.isfinite(included)]
+        if not included.size:
+            return None
+        return float(np.mean(included)), float(np.std(included))
+
+    def _heatmap_point_radius_changed(self, radius):
+        self.heatmap_point_radius_label.setText(f"Radius: {radius} px")
+        self.heatmap_preview.set_placing_radius(radius)
+
+    def _place_heatmap_point(self, x, y):
+        self.heatmap_add_point_button.setChecked(False)
+        point = {"x": x, "y": y, "r": self.heatmap_point_radius_slider.value()}
+        card = QFrame()
+        card.setObjectName("pointCard")
+        card.setFrameShape(QFrame.StyledPanel)
+        grid = QGridLayout(card)
+        grid.setContentsMargins(6, 4, 6, 6)
+        grid.setSpacing(2)
+        point["row"] = card
+        point["spins"] = {}
+        point["title"] = QLabel()
+        point["title"].setStyleSheet("font-weight: bold;")
+        header = QHBoxLayout()
+        header.setSpacing(0)
+        header.addWidget(point["title"], 1)
+        for symbol, tip, step in (
+            ("\u25b2", "Move this point up the list.", -1),
+            ("\u25bc", "Move this point down the list.", 1),
+            ("\u2715", "Remove this point.", 0),
+        ):
+            button = QToolButton()
+            button.setText(symbol)
+            button.setAutoRaise(True)
+            button.setToolTip(tip)
+            small_font = QFont(button.font())
+            small_font.setPointSizeF(max(6.0, self._heatmap_overlay_point_size() * 0.8))
+            button.setFont(small_font)
+            if step:
+                button.clicked.connect(lambda checked=False, p=point, s=step: self._reorder_heatmap_point(p, s))
+            else:
+                button.clicked.connect(lambda checked=False, p=point: self._remove_heatmap_point(p))
+            header.addWidget(button)
+        grid.addLayout(header, 0, 0, 1, 3)
+        for column, (key, caption, tip) in enumerate((
+            ("x", "x pixel", "X position in pixels."),
+            ("y", "y pixel", "Y position in pixels."),
+            ("r", "radius", "Radius in pixels; 0 uses just the selected pixel."),
+        )):
+            spin = QSpinBox()
+            spin.setRange(0, 1_000_000)
+            spin.setValue(point[key])
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setToolTip(tip)
+            spin.valueChanged.connect(lambda value, p=point, k=key: self._heatmap_point_edited(p, k, value))
+            grid.addWidget(QLabel(caption), 1, column, alignment=Qt.AlignHCenter)
+            grid.addWidget(spin, 2, column)
+            grid.setColumnStretch(column, 1)
+            point["spins"][key] = spin
+        point["value_label"] = QLabel()
+        point["value_label"].setWordWrap(True)
+        grid.addWidget(point["value_label"], 3, 0, 1, 3)
+        self._heatmap_points.append(point)
+        self.heatmap_points_layout.addWidget(card)
+        self._selected_heatmap_point = point
+        self._refresh_heatmap_points()
+
+    @staticmethod
+    def _heatmap_overlay_point_size():
+        return HeatmapPreview._overlay_point_size()
+
+    def eventFilter(self, obj, event):
+        """Select a point when its card is clicked and deselect when clicking anywhere else outside the heatmap."""
+        if event.type() == QEvent.MouseButtonPress and isinstance(obj, QWidget) and obj.window() is self:
+            if getattr(self, "_selected_heatmap_point", None) is not None or self._heatmap_points:
+                widget = obj
+                while widget is not None and widget is not self.heatmap_preview:
+                    card_point = next((p for p in self._heatmap_points if p["row"] is widget), None)
+                    if card_point is not None:
+                        if card_point is not self._selected_heatmap_point:
+                            self._selected_heatmap_point = card_point
+                            self._refresh_heatmap_points()
+                        break
+                    widget = widget.parentWidget()
+                else:
+                    if widget is None and self._selected_heatmap_point is not None:
+                        self._selected_heatmap_point = None
+                        self._refresh_heatmap_points()
+        return super().eventFilter(obj, event)
+
+    def _select_heatmap_point(self, index):
+        self._selected_heatmap_point = self._heatmap_points[index] if 0 <= index < len(self._heatmap_points) else None
+        self._refresh_heatmap_points()
+
+    def _move_heatmap_point(self, index, x, y):
+        if 0 <= index < len(self._heatmap_points):
+            point = self._heatmap_points[index]
+            point["x"], point["y"] = x, y
+            for key in ("x", "y"):
+                spin = point["spins"][key]
+                blocked = spin.blockSignals(True)
+                spin.setValue(point[key])
+                spin.blockSignals(blocked)
+            self._refresh_heatmap_points()
+
+    def _reorder_heatmap_point(self, point, step):
+        index = self._heatmap_points.index(point)
+        target = index + step
+        if not 0 <= target < len(self._heatmap_points):
+            return
+        self._heatmap_points[index], self._heatmap_points[target] = self._heatmap_points[target], point
+        self.heatmap_points_layout.insertWidget(target, point["row"])
+        self._refresh_heatmap_points()
+
+    def _heatmap_point_edited(self, point, key, value):
+        point[key] = value
+        self._refresh_heatmap_points()
+
+    def _remove_heatmap_point(self, point):
+        if self._selected_heatmap_point is point:
+            self._selected_heatmap_point = None
+        self._heatmap_points.remove(point)
+        self.heatmap_points_layout.removeWidget(point["row"])
+        point["row"].deleteLater()
+        self._refresh_heatmap_points()
+
+    def _refresh_heatmap_points(self):
+        """Recompute every point's value for the current heatmap and redraw the markers."""
+        if not hasattr(self, "heatmap_preview"):
+            return
+        values, mask = self._cached_heatmap_values_and_mask()
+        for index, point in enumerate(self._heatmap_points, start=1):
+            if values is not None:
+                height, width = values.shape[:2]
+                for key, limit in (("x", width - 1), ("y", height - 1)):
+                    point[key] = min(point[key], limit)
+                    spin = point["spins"][key]
+                    blocked = spin.blockSignals(True)
+                    spin.setMaximum(limit)
+                    spin.setValue(point[key])
+                    spin.blockSignals(blocked)
+                stats = self._heatmap_point_value(point, values, mask)
+                channel = self.heatmap_channels.get(self.current_heatmap)
+                if channel is not None and stats is not None:
+                    before = self._heatmap_point_value(point, channel[0], mask)
+                    after = self._heatmap_point_value(point, channel[1], mask)
+                    text = (
+                        f"Before {before[0]:.2f}  SD {before[1]:.2f}\n"
+                        f"After {after[0]:.2f}  SD {after[1]:.2f}\n"
+                        f"Change {stats[0]:.2f}  SD {stats[1]:.2f}"
+                    )
+                else:
+                    text = None
+            else:
+                stats = None
+                text = None
+            if text is None:
+                text = "No unmasked pixels" if stats is None else f"Avg {stats[0]:.2f}  SD {stats[1]:.2f}"
+            point["title"].setText(f"Point {index}")
+            point["value_label"].setText(text)
+            point["row"].setStyleSheet(
+                "#pointCard { border: 2px solid #ffb000; }" if point is self._selected_heatmap_point else ""
+            )
+        self.heatmap_no_points_label.setVisible(not self._heatmap_points)
+        selected = (
+            self._heatmap_points.index(self._selected_heatmap_point)
+            if self._selected_heatmap_point in self._heatmap_points else None
+        )
+        self.heatmap_preview.set_points([(p["x"], p["y"], p["r"]) for p in self._heatmap_points], selected)
 
     def _reset_heatmap_zoom(self):
         if not self.heatmap_preview._base_pixmap.isNull():
@@ -4698,11 +5177,11 @@ class MainWindow(QMainWindow):
             return
 
         self._analysis_tab_states = {
-            tab: tab.isEnabled()
+            tab: self._tab_content_enabled(tab)
             for tab in (self.load_tab, self.mask_tab, self.check_alignment_tab)
         }
         for tab in self._analysis_tab_states:
-            self._set_tab_content_enabled(tab, False)
+            self._set_tab_content_enabled(tab, False, suspended=True)
         self.analysis_settings_group.setEnabled(False)
         self.analyze_button.setEnabled(False)
         self.status_label.setText("Analysis in progress. The previous report remains visible until it completes.")
@@ -4757,7 +5236,10 @@ class MainWindow(QMainWindow):
                     self.unified_progress_label.setText("Analysis cancelled.")
                 return
             summary_lines = self.dict_to_string(thread.result, indent=" "*4, section_break="\n"+("-" * 64)+"\n")
-            self._set_heatmap_results(thread.heatmaps, thread.heatmap_masks, thread.options, thread.heatmap_statistics)
+            self._set_heatmap_results(
+                thread.heatmaps, thread.heatmap_masks, thread.options, thread.heatmap_statistics,
+                thread.heatmap_channels,
+            )
             self.report.setPlainText(summary_lines + "\n")
             self._analysis_result = thread.result
             self._analysis_table = thread.table_rows
