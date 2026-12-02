@@ -14,25 +14,36 @@
 - [x] Add Invert Y checkbox support to image_data_colour class
 - [x] Update analysis_options to store normal map metric parameters
 
-## Phase 2: UI Tab Completion (IN PROGRESS)
-- [ ] Tab 2 (Mask generation): Disable generate masks, only allow mask import in Normal Maps mode
-- [ ] Tab 4 (Analysis options): Replace color space selector with normal map metrics selection
-  - [ ] Roughness with window size spinner
-  - [ ] Macro-tilt with sigma parameter
-  - [ ] Curvature checkbox
-  - [ ] Angular deviation with blur sigma
-- [ ] Tab 5 (Heatmaps): Display normal map metrics with diverging/sequential colormaps
-  - [ ] Support for $\Delta V$, $\Delta \alpha$, $\Delta |H|$, $\theta$ metric selectors
-  - [ ] Diverging colormaps (RdBu_r, coolwarm) for signed metrics
-  - [ ] Sequential colormaps (viridis, inferno) for $\theta$
-  - [ ] Colorbar labels with physical interpretation
+## Phase 2: UI Tab Completion (COMPLETED ✓)
+- [x] Tab 2 (Mask generation): Disable generate masks, only allow mask import in Normal Maps mode
+  - [x] "Use mask" checkbox disabled in Normal Maps mode
+  - [x] All mask generation controls disabled
+  - [x] Informative message displayed
+  - [x] Mask import enabled
+- [x] Tab 4 (Analysis options): Replace color space selector with normal map metrics selection
+  - [x] Roughness with window size spinner (3-51, odd only)
+  - [x] Macro-tilt with sigma parameter (0-100 px)
+  - [x] Curvature checkbox
+  - [x] Angular deviation with blur sigma (0-50 px)
+  - [x] All controls sync to analysis_options via .sync_from_ui()
+- [x] Tab 5 (Heatmaps): Display normal map metrics with diverging/sequential colormaps
+  - [x] Support for $\Delta V$, $\Delta \alpha$, $\Delta |H|$, $\theta$ metric selectors
+  - [x] Diverging colormaps (RdBu_r, coolwarm) for signed metrics
+  - [x] Sequential colormaps (viridis) for $\theta$
+  - [x] Physical interpretation labels
+- [x] Image Cards (Tab 1): Add Invert Y checkbox
+  - [x] Add Invert Y checkbox to image card UI when Normal Maps mode is active
+  - [x] Wire checkbox to image_data_colour.invert_y attribute (per image)
+  - [x] Hidden in Color Images mode
 
-## Phase 3: Invert Y Checkbox in Image Cards
-- [ ] Add Invert Y checkbox to image card UI when Normal Maps mode is active
-- [ ] Wire checkbox to image_data_colour.invert_y attribute
-- [ ] Load normal maps with Y-inversion in loading thread
+## Phase 3: Workflow Integration (NEXT)
+- [ ] Wire Tab 4 metric selections to normal_analysis.py functions
+- [ ] Add normal map metric computation to analysis thread
+- [ ] Generate and display normal map heatmaps in Tab 5
+- [ ] Update summary statistics for normal map metrics
+- [ ] Test full workflow COLOR_IMAGES → NORMAL_MAPS → analysis
 
-## Phase 4: Testing & Validation
+## Phase 4: Testing & Validation (NEXT)
 - [ ] Integration tests for before/after normal map workflows
 - [ ] Manual UI testing of mode switching and tab transitions
 - [ ] Verify colormap display and export functionality
