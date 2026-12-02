@@ -2459,6 +2459,7 @@ class MainWindow(QMainWindow):
         self.normal_maps_radio = QRadioButton("Normal Maps")
         self.normal_maps_radio.setToolTip("Compare surface topography (roughness, tilt, curvature)")
         self.normal_maps_radio.toggled.connect(self._on_analysis_mode_changed)
+        self.normal_maps_radio.setEnabled(False) # Comment out to enable normal mode (not working yet, see 'To Do.md')
         self.analysis_mode_buttons[AnalysisMode.NORMAL_MAPS] = self.normal_maps_radio
         mode_layout.addWidget(self.normal_maps_radio)
         
