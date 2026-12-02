@@ -5,7 +5,7 @@ a = Analysis(
     ['main.py'],
     pathex=['src'],
     binaries=[],
-    datas=[],
+    datas=[('paperca_icon.ico', '.')],
     hiddenimports=['paperdiff', 'paperdiff.workflow', 'paperdiff.image_state', 'paperdiff.loading', 'paperdiff.stats'],
     hookspath=[],
     hooksconfig={},

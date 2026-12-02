@@ -27,6 +27,24 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+
+def get_icon_path():
+    """Get the path to the application icon, handling both development and bundled exe modes."""
+    # First try the bundled location (when running as frozen exe)
+    if getattr(sys, 'frozen', False):
+        # Running as bundled executable
+        base_path = Path(sys.executable).parent
+        icon_path = base_path / "paperca_icon.ico"
+        if icon_path.exists():
+            return icon_path
+    
+    # Fall back to development location
+    icon_path = PROJECT_ROOT / "paperca_icon.ico"
+    if icon_path.exists():
+        return icon_path
+    
+    return None
+
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QSize, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFontDatabase
 from PySide6.QtWidgets import (
@@ -1386,8 +1404,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Paper Conservation Analysis")
         
         # Set window icon with transparency support
-        icon_path = Path(__file__).resolve().parent / "paperca_icon.ico"
-        if icon_path.exists():
+        icon_path = get_icon_path()
+        if icon_path:
             icon = QIcon(str(icon_path))
             self.setWindowIcon(icon)
         
@@ -5477,8 +5495,8 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     
     # Set application icon (appears in taskbar and window)
-    icon_path = Path(__file__).resolve().parent / "paperca_icon.ico"
-    if icon_path.exists():
+    icon_path = get_icon_path()
+    if icon_path:
         app.setWindowIcon(QIcon(str(icon_path)))
     
     window = MainWindow()
