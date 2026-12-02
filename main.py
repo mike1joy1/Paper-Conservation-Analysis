@@ -1117,6 +1117,10 @@ class ImageCardWidget(QFrame):
     
     PREVIEW_WIDTH = 234
     PREVIEW_HEIGHT = 176  # 4:3
+    CARD_WIDTH_COLOR = 250
+    CARD_HEIGHT_COLOR = 350
+    CARD_WIDTH_NORMAL = 250
+    CARD_HEIGHT_NORMAL = 400  # Bigger to accommodate Invert Y checkbox
 
     def __init__(self, image_id: str, pixmap=None, parent=None, filename: str = "", details: str = ""):
         """Initialize the card with an ID and optional preview pixmap.
@@ -1131,11 +1135,14 @@ class ImageCardWidget(QFrame):
         self.setObjectName("imageCard")
         self._loaded = False
         # Painted manually (no stylesheet) so child checkboxes and buttons keep the native app styling.
-        self.setFixedSize(250, 350)
+        self._is_normal_maps_mode = False
+        self._update_card_size()
+        self._main_layout = None
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
+        self._main_layout = layout
         
         header = QHBoxLayout()
         self.filename_label = QLabel(filename)
@@ -1200,6 +1207,13 @@ class ImageCardWidget(QFrame):
         checkbox_layout.addWidget(self.load_button)
         layout.addLayout(checkbox_layout)
 
+        # Invert Y checkbox (for Normal Maps mode) - BEFORE arrow buttons
+        self.invert_y_checkbox = QCheckBox("Invert Y (DirectX)")
+        self.invert_y_checkbox.setToolTip("Check for DirectX convention (+Y down); uncheck for OpenGL (+Y up)")
+        self.invert_y_checkbox.setChecked(False)
+        self.invert_y_checkbox.setVisible(False)
+        layout.addWidget(self.invert_y_checkbox)
+
         arrow_layout = QHBoxLayout()
         self.left_button = QPushButton("◀")
         self.left_button.setToolTip("Move this image earlier in the order")
@@ -1214,23 +1228,31 @@ class ImageCardWidget(QFrame):
         arrow_layout.addWidget(self.right_button)
         layout.addLayout(arrow_layout)
         
-        # Invert Y checkbox (for Normal Maps mode)
-        self.invert_y_checkbox = QCheckBox("Invert Y (DirectX)")
-        self.invert_y_checkbox.setToolTip("Check for DirectX convention (+Y down); uncheck for OpenGL (+Y up)")
-        self.invert_y_checkbox.setChecked(False)
-        self.invert_y_checkbox.setVisible(False)
-        layout.addWidget(self.invert_y_checkbox)
-        
         # Ticking one box unticks the other; both may be unticked.
         self.before_checkbox.toggled.connect(lambda checked: checked and self.after_checkbox.setChecked(False))
         self.after_checkbox.toggled.connect(lambda checked: checked and self.before_checkbox.setChecked(False))
         self.before_checkbox.toggled.connect(lambda _checked: self.update())
         self.after_checkbox.toggled.connect(lambda _checked: self.update())
 
+    def _update_card_size(self):
+        """Update card size based on analysis mode."""
+        if self._is_normal_maps_mode:
+            self.setFixedSize(self.CARD_WIDTH_NORMAL, self.CARD_HEIGHT_NORMAL)
+        else:
+            self.setFixedSize(self.CARD_WIDTH_COLOR, self.CARD_HEIGHT_COLOR)
+
+    def set_normal_maps_mode(self, is_normal_maps: bool):
+        """Update card size and invert Y checkbox visibility for Normal Maps mode."""
+        self._is_normal_maps_mode = is_normal_maps
+        self._update_card_size()
+        if hasattr(self, 'invert_y_checkbox'):
+            self.invert_y_checkbox.setVisible(is_normal_maps)
+
     def set_loaded(self, loaded: bool):
         """Show a green border while the image is loaded for analysis."""
         self._loaded = loaded
         self.update()
+
 
     def paintEvent(self, event):
         """Draw the card background and border."""
@@ -2091,6 +2113,15 @@ class MainWindow(QMainWindow):
         if image_id in self.images:
             self._discard_image(image_id)
             self._publish_loaded_state()
+
+    def _unload_all_images(self):
+        """Unload all loaded images (for example when switching analysis modes)."""
+        # Get list of image IDs currently loaded
+        loaded_ids = list(self.images.keys())
+        for image_id in loaded_ids:
+            self._discard_image(image_id)
+        # Update UI state
+        self._publish_loaded_state()
 
     def _on_card_move_requested(self, image_id, step):
         """Move a card left or right in the grid and re-order the loaded images to match, without reloading."""
@@ -3542,7 +3573,7 @@ class MainWindow(QMainWindow):
             """Update threshold label, with mode-aware messaging."""
             if self.analysis_mode == AnalysisMode.NORMAL_MAPS:
                 self.mask_threshold_label.setText(
-                    "Mask generation disabled in Normal Maps mode. Import a mask to use it."
+                    "Masks disabled in Normal Maps mode."
                 )
                 self.mask_threshold_label.setStyleSheet("color: #808080; font-style: italic;")
             else:
@@ -3870,7 +3901,7 @@ class MainWindow(QMainWindow):
         if is_normal_maps:
             if hasattr(self, "mask_threshold_label"):
                 self.mask_threshold_label.setText(
-                    "Mask generation disabled in Normal Maps mode. Import a mask to use it."
+                    "Masks disabled in Normal Maps mode."
                 )
                 self.mask_threshold_label.setStyleSheet("color: #808080; font-style: italic;")
 
@@ -3911,13 +3942,16 @@ class MainWindow(QMainWindow):
             self.heatmap_metric_selector.setVisible(is_normal_maps)
 
     def _refresh_image_card_ui(self):
-        """Show/hide Invert Y checkbox on image cards based on analysis mode."""
+        """Update image cards for Normal Maps mode (resize and show/hide Invert Y checkbox)."""
         is_normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
         
-        # Update all existing image cards
+        # Update all existing image cards (resize and checkbox visibility)
         for card in self.image_cards_area.cards():
-            if hasattr(card, "invert_y_checkbox"):
-                card.invert_y_checkbox.setVisible(is_normal_maps)
+            if hasattr(card, "set_normal_maps_mode"):
+                card.set_normal_maps_mode(is_normal_maps)
+        
+        # Unload all images when switching modes
+        self._unload_all_images()
 
     def _create_analysis_options_tab(self):
         """Tab 4: configure and run the analysis, with the report beside the settings."""
