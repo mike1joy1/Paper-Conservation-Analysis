@@ -113,6 +113,7 @@ class image_data_colour:
         """Initialise an image's pixels, masks, and reference colours."""
         self.key = key
         self.file_path = file_path
+        self.mask_file_path: str | None = None
         self.pixels: dict[str, np.ndarray] = {}
         self.masks: dict[str, np.ndarray] = {}
         self.mask_border: np.ndarray | None = None
@@ -152,6 +153,7 @@ class image_data_colour:
 
     def _reset_masks_to_full(self, check_cancelled: Callable[[], None] | None = None):
         """Reset paper and ink masks to include every loaded pixel."""
+        self.mask_file_path = None
         if "rgb" in self.pixels:
             shape = np.asarray(self.pixels["rgb"]).shape[:2]
         else:
@@ -196,6 +198,7 @@ class image_data_colour:
         if name not in {"paper", "ink"}:
             raise ValueError(f"Unsupported mask '{name}'")
         array = self._mask_to_rgb(mask)
+        self.mask_file_path = None
         self.masks[name] = array
         self.masks_exists[name] = True
 
@@ -205,6 +208,7 @@ class image_data_colour:
             raise ValueError("Load an image before exporting its mask.")
         image = mask_to_colour_image(self.masks["paper"], self.masks["ink"])
         Image.fromarray(image).save(path, format="PNG")
+        self.mask_file_path = path
 
     def import_mask(self, path: str):
         """Import a matching-resolution colour mask and replace both region masks."""
@@ -226,6 +230,7 @@ class image_data_colour:
         self.masks = masks
         self.mask_border = border
         self.masks_exists = {"paper": True, "ink": True}
+        self.mask_file_path = path
 
     def load_from_path(
         self, path: str, check_cancelled: Callable[[], None] | None = None,
@@ -341,4 +346,5 @@ class image_data_colour:
         self.mask_border = self._mask_to_rgb(np.asarray(border_mask, dtype=bool))
         self.masks_exists["paper"] = True
         self.masks_exists["ink"] = True
+        self.mask_file_path = None
         return self.masks["paper"], self.masks["ink"], self.mask_border

@@ -806,6 +806,191 @@ def _image_report_data(image, paper_mask, ink_mask):
     }
 
 
+TABLE_VALUE_COLUMNS = (
+    "R", "G", "B", "R SD", "G SD", "B SD",
+    "L*", "a*", "b*", "L* SD", "a* SD", "b* SD",
+    "sRGB Euclidean", "sRGB redmean", "ΔE76", "ΔE94", "ΔE2000", "ΔE CMC",
+)
+TABLE_COLUMNS = ("Image", "Image filename", "Mask", "Mask filename") + tuple(
+    column for name in TABLE_VALUE_COLUMNS for column in (name, name + "+-")
+)
+
+
+def _analysis_masks(images, op):
+    """Return the per-image paper and ink masks the analysis uses (full masks when masks are off)."""
+    paper_mask = {key: np.ones_like(image.masks["paper"], dtype=bool) for key, image in images.items()}
+    ink_mask = dict(paper_mask)
+    if op.use_masks:
+        paper_mask = {key: image.masks["paper"] for key, image in images.items()}
+        ink_mask = {key: image.masks["ink"] for key, image in images.items()}
+        if op.intersection_mask and len(images) > 1:
+            if op.int_paper_mask is not None:
+                paper_mask = {key: op.int_paper_mask for key in images}
+            if op.int_ink_mask is not None:
+                ink_mask = {key: op.int_ink_mask for key in images}
+    return paper_mask, ink_mask
+
+
+def _table_labels(before_count, after_count):
+    """Name each image for the CSV tables ("Image", or "Before 1", "After 2", ...)."""
+    if before_count == 1 and after_count == 0:
+        return {"b1": "Image"}
+    return {
+        f"{prefix}{index}": f"{group} {index}"
+        for group, prefix, count in (("Before", "b", before_count), ("After", "a", after_count))
+        for index in range(1, count + 1)
+    }
+
+
+def _combined_mask_files(images, op):
+    """Return the mask filenames merged into a combined mask, or "" when masks are not combined."""
+    if not (op.use_masks and op.intersection_mask and len(images) > 1):
+        return ""
+    names = []
+    for image in images.values():
+        path = getattr(image, "mask_file_path", None)
+        if path and os.path.basename(path) not in names:
+            names.append(os.path.basename(path))
+    return "; ".join(names)
+
+
+IMAGE_DATA_COLUMNS = (
+    "Image", "Image filename", "Mask filename", "Resolution", "Total Pixels",
+    "Paper Pixels", "Paper Percentage", "Ink Pixels", "Ink Percentage",
+    "Unused Pixels", "Unused Percentage", "Pixels in Both", "Pixels in Both Percentage",
+)
+
+
+def image_data_table(before_images, after_images, op) -> list[dict]:
+    """Build one row of image and mask statistics per image file."""
+    images = {f"b{index}": image for index, image in enumerate(before_images, start=1)}
+    images.update({f"a{index}": image for index, image in enumerate(after_images, start=1)})
+    labels = _table_labels(len(before_images), len(after_images))
+    paper_mask, ink_mask = _analysis_masks(images, op)
+    combined = _combined_mask_files(images, op)
+    rows = []
+    for key, image in images.items():
+        data = _image_report_data(image, paper_mask[key], ink_mask[key])
+        path = getattr(image, "file_path", None)
+        mask_path = getattr(image, "mask_file_path", None) if op.use_masks else None
+        row = {
+            "Image": labels[key],
+            "Image filename": os.path.basename(path) if path else "",
+            "Mask filename": combined or (os.path.basename(mask_path) if mask_path else ""),
+            "Resolution": data["Resolution"],
+        }
+        for name in IMAGE_DATA_COLUMNS[4:]:
+            value = float(data[name])
+            row[name] = f"{value:.2f}" if name.endswith("Percentage") else f"{value:.0f}"
+        rows.append(row)
+    return rows
+
+
+def analysis_table(before_images, after_images, op, check_cancelled=None) -> list[dict]:
+    """Build one row per image, average and change, keyed by TABLE_COLUMNS (unavailable cells are blank)."""
+    if not before_images or not op.mean_comparison:
+        return []
+    images = {f"b{index}": image for index, image in enumerate(before_images, start=1)}
+    images.update({f"a{index}": image for index, image in enumerate(after_images, start=1)})
+    before_keys = [key for key in images if key.startswith("b")]
+    after_keys = [key for key in images if key.startswith("a")]
+
+    paper_mask, ink_mask = _analysis_masks(images, op)
+    combined = _combined_mask_files(images, op)
+    regions = [("Paper", paper_mask), ("Ink", ink_mask)] if op.use_masks else [("None", paper_mask)]
+
+    spaces = []
+    if op.rgb_comparison:
+        spaces.append(("rgb", ("R", "G", "B"), op.srgb_scale, rgb_distance_dict, _channel_decimals(op, "sRGB")))
+    if op.lab_comparison:
+        spaces.append(("lab", ("L*", "a*", "b*"), _ceilab_channel_scale(op), delta_e_dict,
+                       _channel_decimals(op, "CEILAB")))
+
+    def label(group, key):
+        if not after_keys and len(before_keys) == 1:
+            return "Image"
+        return f"{group} {key[1:]}"
+
+    rows = []
+    for region, masks in regions:
+        region_rows = {}
+        measurements = {}
+        for space, _channels, _scale, _distance, _dps in spaces:
+            pixels = {key: image.get_pixels(space) for key, image in images.items()}
+            measurements[space] = {}
+            for key in images:
+                if check_cancelled is not None:
+                    check_cancelled()
+                measurements[space][key] = image_avg_sd(pixels[key], masks[key], check_cancelled)
+
+        def new_row(name, key=None):
+            row = dict.fromkeys(TABLE_COLUMNS, "")
+            row["Image"] = name
+            if key is not None:
+                path = getattr(images[key], "file_path", None)
+                row["Image filename"] = os.path.basename(path) if path else ""
+                row["Mask"] = region
+                mask_path = getattr(images[key], "mask_file_path", None) if op.use_masks else None
+                row["Mask filename"] = combined or (os.path.basename(mask_path) if mask_path else "")
+            else:
+                row["Mask"] = region
+                row["Mask filename"] = combined
+            return row
+
+        def fill(row, space, channels, dps, avg, avg_pm, sd, sd_pm):
+            for index, channel in enumerate(channels):
+                for name, value, pm in ((channel, avg, avg_pm), (channel + " SD", sd, sd_pm)):
+                    row[name] = f"{value[index]:.{dps[index]}f}"
+                    if pm is not None:
+                        row[name + "+-"] = f"{pm[index]:.{dps[index]}f}"
+
+        def group_rows(group, keys):
+            group_data = []
+            for key in keys:
+                row = new_row(label(group, key), key)
+                for space, channels, scale, _distance, (dps, _delta_dp) in spaces:
+                    avg, sd = (value * scale for value in measurements[space][key])
+                    fill(row, space, channels, dps, avg, None, sd, None)
+                rows.append(row)
+            if not after_keys and len(before_keys) == 1:
+                return None
+            average = new_row(f"{group} avg")
+            summary = {}
+            for space, channels, scale, _distance, (dps, _delta_dp) in spaces:
+                values = [[value * scale for value in measurements[space][key]] for key in keys]
+                avg = sum(item[0] for item in values) / len(values)
+                sd = sum(item[1] for item in values) / len(values)
+                avg_pm = _half_range([item[0] for item in values])
+                sd_pm = _half_range([item[1] for item in values])
+                fill(average, space, channels, dps, avg, avg_pm, sd, sd_pm)
+                summary[space] = (avg, avg_pm, sd, sd_pm)
+            rows.append(average)
+            return summary
+
+        before_summary = group_rows("Before", before_keys)
+        if not after_keys:
+            continue
+        after_summary = group_rows("After", after_keys)
+        change = new_row("Change")
+        for space, channels, _scale, distance_fn, (dps, delta_dp) in spaces:
+            b_avg, b_avg_pm, b_sd, b_sd_pm = before_summary[space]
+            a_avg, a_avg_pm, a_sd, a_sd_pm = after_summary[space]
+            fill(change, space, channels, dps, a_avg - b_avg, _combine_uncertainties(b_avg_pm, a_avg_pm),
+                 a_sd - b_sd, _combine_uncertainties(b_sd_pm, a_sd_pm))
+            distances = [
+                distance_fn(measurements[space][before][0], measurements[space][after][0])
+                for before in before_keys for after in after_keys
+            ]
+            for name in distances[0]:
+                values = [item[name] for item in distances]
+                change[name] = f"{sum(values) / len(values):.{delta_dp}f}"
+                pm = _half_range(values)
+                if pm is not None:
+                    change[name + "+-"] = f"{pm:.{delta_dp}f}"
+        rows.append(change)
+    return rows
+
+
 def image_analysis(
     before_images: list[image_data_colour],
     after_images: list[image_data_colour],

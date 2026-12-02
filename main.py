@@ -13,6 +13,7 @@ import sys
 import tempfile
 import traceback
 from copy import copy
+from datetime import datetime
 from pathlib import Path
 from threading import Event
 
@@ -44,6 +45,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -74,7 +77,10 @@ from paperdiff.heatmaps import (
 )
 from paperdiff.loading import load_image
 from paperdiff.stats import verdict_for_region
-from paperdiff.workflow import describe_region_change, heatmap_report_statistics, image_analysis
+from paperdiff.workflow import (
+    TABLE_COLUMNS, IMAGE_DATA_COLUMNS, analysis_table, image_data_table,
+    describe_region_change, heatmap_report_statistics, image_analysis,
+)
 
 
 # Each status specifies a colour and whether its circle is filled.
@@ -254,6 +260,8 @@ class AnalysisThread(QThread):
         self.images = dict(enumerate(images))
         self.options = copy(options)
         self.result = None
+        self.table_rows = []
+        self.image_rows = []
         self.heatmaps = {}
         self.heatmap_masks = None
         self.heatmap_statistics = {}
@@ -296,6 +304,10 @@ class AnalysisThread(QThread):
                 self.before_images, self.after_images, self.options,
                 progress=self._start_task, check_cancelled=self._check_cancelled
             )
+            self.table_rows = analysis_table(
+                self.before_images, self.after_images, self.options, check_cancelled=self._check_cancelled
+            )
+            self.image_rows = image_data_table(self.before_images, self.after_images, self.options)
             if self.options.per_pixel_comparison:
                 self.heatmaps = calculate_heatmaps(
                     self.before_images, self.after_images, self.options,
@@ -1116,6 +1128,9 @@ class MainWindow(QMainWindow):
         self._heatmap_export_thread = None
         self._close_after_heatmap_export = False
         self._analysis_result = None
+        self._analysis_table = []
+        self._analysis_image_rows = []
+        self._analysis_time = None
         self._progress_thread = None
         self._progress_cancel = None
         self._alignment_tab_visited = False
@@ -3719,31 +3734,51 @@ class MainWindow(QMainWindow):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("Export analysis CSV")
-        dialog.resize(600, 550)
+        dialog.resize(600, 560)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("Select report fields to export:"))
-        tree = QTreeWidget()
-        tree.setHeaderLabels(["Report fields"])
-        layout.addWidget(tree, 1)
-        leaves = []
+        uncertainty_checkbox = QCheckBox("Include uncertainty (±)")
+        uncertainty_checkbox.setChecked(True)
+        layout.addWidget(uncertainty_checkbox)
+        options_checkbox = QCheckBox("Include analysis options")
+        layout.addWidget(options_checkbox)
+        image_data_checkbox = QCheckBox("Include image data (one row per file, above the colour data)")
+        layout.addWidget(image_data_checkbox)
+        layout.addWidget(QLabel("Colour data columns:"))
+        column_list = QListWidget()
+        value_columns = [column for column in TABLE_COLUMNS if not column.endswith("+-")]
+        for column in value_columns:
+            item = QListWidgetItem(column)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            column_list.addItem(item)
+        layout.addWidget(column_list, 1)
 
-        def add_fields(parent, data, path=()):
-            for name, value in data.items():
-                item = QTreeWidgetItem(parent, [str(name)])
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                field_path = path + (str(name),)
-                if isinstance(value, dict) and value:
-                    item.setFlags(item.flags() | Qt.ItemIsAutoTristate)
-                    add_fields(item, value, field_path)
-                else:
-                    leaves.append((item, field_path, value))
-                item.setCheckState(0, Qt.Checked)
+        def has_data(column):
+            return any(row.get(column) or row.get(column + "+-") for row in self._analysis_table)
 
-        add_fields(tree, self._analysis_result)
-        tree.expandToDepth(1)
+        def set_columns(only_with_data):
+            for index, column in enumerate(value_columns):
+                column_list.item(index).setCheckState(
+                    Qt.Checked if not only_with_data or has_data(column) else Qt.Unchecked
+                )
+
+        column_buttons = QHBoxLayout()
+        select_all = QPushButton("Select all columns")
+        select_all.clicked.connect(lambda: set_columns(False))
+        select_data = QPushButton("Select non-empty columns")
+        select_data.clicked.connect(lambda: set_columns(True))
+        column_buttons.addWidget(select_all)
+        column_buttons.addWidget(select_data)
+        layout.addLayout(column_buttons)
         path_row = QHBoxLayout()
         path_input = QLineEdit()
         path_input.setPlaceholderText("CSV file path")
+        first_before = next(iter(self._before_ids()), None)
+        first_path = getattr(self.images.get(first_before), "file_path", None)
+        if first_path and self._analysis_time is not None:
+            path_input.setText(str(
+                Path(first_path).parent / "PCA_Results" / f"PCA_Results_{self._analysis_time:%Y%m%d_%H%M%S}.csv"
+            ))
         browse = QPushButton("Browse…")
 
         def choose_path():
@@ -3764,10 +3799,6 @@ class MainWindow(QMainWindow):
         selection = {}
 
         def accept_export():
-            rows = [(path, value) for item, path, value in leaves if item.checkState(0) == Qt.Checked]
-            if not rows:
-                QMessageBox.warning(dialog, "Nothing selected", "Select at least one report field.")
-                return
             text = path_input.text().strip()
             if not text or "\x00" in text:
                 QMessageBox.warning(dialog, "Missing file", "Choose a CSV file path.")
@@ -3778,6 +3809,8 @@ class MainWindow(QMainWindow):
                 return
             if not path.suffix:
                 path = path.with_suffix(".csv")
+            if path.parent.name == "PCA_Results" and not path.parent.exists() and path.parent.parent.is_dir():
+                path.parent.mkdir()
             if path.suffix.lower() != ".csv" or not path.parent.is_dir():
                 QMessageBox.warning(dialog, "Invalid file", "Choose a CSV file in an existing folder.")
                 return
@@ -3786,13 +3819,28 @@ class MainWindow(QMainWindow):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             ) != QMessageBox.Yes:
                 return
-            selection.update(path=path, rows=rows)
+            checked = {column_list.item(index).text() for index in range(column_list.count())
+                       if column_list.item(index).checkState() == Qt.Checked}
+            if not checked:
+                QMessageBox.warning(dialog, "Nothing selected", "Select at least one column.")
+                return
+            selection.update(
+                path=path, columns=checked, include_uncertainty=uncertainty_checkbox.isChecked(),
+                include_options=options_checkbox.isChecked(), include_image_data=image_data_checkbox.isChecked(),
+            )
             dialog.accept()
 
         buttons.accepted.connect(accept_export)
         if dialog.exec() != QDialog.Accepted:
             return
-        path, rows = selection["path"], selection["rows"]
+
+        path = selection["path"]
+        columns = [
+            column for column in TABLE_COLUMNS
+            if (column[:-2] if column.endswith("+-") else column) in selection["columns"]
+            and (selection["include_uncertainty"] or not column.endswith("+-"))
+        ]
+        extras = selection["include_options"] or selection["include_image_data"]
         temporary_path = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -3800,11 +3848,24 @@ class MainWindow(QMainWindow):
             ) as temporary:
                 temporary_path = Path(temporary.name)
                 writer = csv.writer(temporary)
-                depth = max(len(field_path) for field_path, _ in rows)
-                writer.writerow([f"Level {index}" for index in range(1, depth + 1)] + ["Value"])
-                for field_path, value in rows:
-                    writer.writerow([_csv_cell(part) for part in field_path]
-                                    + [""] * (depth - len(field_path)) + [_csv_cell(value)])
+                if selection["include_options"]:
+                    writer.writerow(["Analysis options"])
+                    for name, value in (self._analysis_snapshot or {}).items():
+                        if isinstance(value, (list, tuple)):
+                            value = "; ".join(str(item) for item in value)
+                        writer.writerow([_csv_cell(name), _csv_cell(value)])
+                    writer.writerow([])
+                if selection["include_image_data"]:
+                    writer.writerow(["Image data"])
+                    writer.writerow(IMAGE_DATA_COLUMNS)
+                    for row in self._analysis_image_rows:
+                        writer.writerow([_csv_cell(row.get(column, "")) for column in IMAGE_DATA_COLUMNS])
+                    writer.writerow([])
+                if extras:
+                    writer.writerow(["Colour data"])
+                writer.writerow(columns)
+                for row in self._analysis_table:
+                    writer.writerow([_csv_cell(row.get(column, "")) for column in columns])
             os.replace(temporary_path, path)
         except (OSError, ValueError, csv.Error) as exc:
             QMessageBox.critical(self, "CSV export failed", f"Unable to export {path}:\n{exc}")
@@ -4589,6 +4650,9 @@ class MainWindow(QMainWindow):
             self._set_heatmap_results(thread.heatmaps, thread.heatmap_masks, thread.options, thread.heatmap_statistics)
             self.report.setPlainText(summary_lines + "\n")
             self._analysis_result = thread.result
+            self._analysis_table = thread.table_rows
+            self._analysis_image_rows = thread.image_rows
+            self._analysis_time = datetime.now()
             self._update_export_actions()
             self._analysis_snapshot = thread.options.to_dict()
             self._analysis_mask_revision = self._analysis_started_mask_revision
