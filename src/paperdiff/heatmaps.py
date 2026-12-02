@@ -19,6 +19,33 @@ HEATMAP_PALETTES = {
     "Greyscale": ("#000000", "#ffffff"),
 }
 
+NORMAL_MAP_HEATMAP_METRICS = {
+    "roughness": {
+        "label": "Δ V (Roughness)",
+        "colormap": "RdBu_r",
+        "signed": True,
+        "interpretation": "+ Roughened / - Smoothed"
+    },
+    "macro_tilt": {
+        "label": "Δ α (Macro-Tilt)",
+        "colormap": "coolwarm",
+        "signed": True,
+        "interpretation": "- Flattened / + More Cockled"
+    },
+    "mean_curvature": {
+        "label": "Δ |H| (Mean Curvature)",
+        "colormap": "coolwarm",
+        "signed": True,
+        "interpretation": "- Relief Crushed / + Relief Increased"
+    },
+    "angular_deviation": {
+        "label": "θ (Angular Deviation)",
+        "colormap": "viridis",
+        "signed": False,
+        "interpretation": "Angular Deviation (degrees)"
+    },
+}
+
 
 def heatmap_value_bounds(metric, options, absolute=False):
     """Return conservative bounds for changes between normalised sRGB images."""

@@ -92,7 +92,7 @@ from PySide6.QtWidgets import (
 
 from paperdiff.image_state import AnalysisMode, analysis_options, image_data_colour, mask_to_colour_image
 from paperdiff.heatmaps import (
-    CHANNEL_METRICS, HEATMAP_METRICS, HEATMAP_PALETTES,
+    CHANNEL_METRICS, HEATMAP_METRICS, HEATMAP_PALETTES, NORMAL_MAP_HEATMAP_METRICS,
     calculate_heatmaps, heatmap_value_bounds, render_display_heatmap,
 )
 from paperdiff.loading import load_image
@@ -1213,6 +1213,14 @@ class ImageCardWidget(QFrame):
         arrow_layout.addStretch(1)
         arrow_layout.addWidget(self.right_button)
         layout.addLayout(arrow_layout)
+        
+        # Invert Y checkbox (for Normal Maps mode)
+        self.invert_y_checkbox = QCheckBox("Invert Y (DirectX)")
+        self.invert_y_checkbox.setToolTip("Check for DirectX convention (+Y down); uncheck for OpenGL (+Y up)")
+        self.invert_y_checkbox.setChecked(False)
+        self.invert_y_checkbox.setVisible(False)
+        layout.addWidget(self.invert_y_checkbox)
+        
         # Ticking one box unticks the other; both may be unticked.
         self.before_checkbox.toggled.connect(lambda checked: checked and self.after_checkbox.setChecked(False))
         self.after_checkbox.toggled.connect(lambda checked: checked and self.before_checkbox.setChecked(False))
@@ -2492,6 +2500,10 @@ class MainWindow(QMainWindow):
         # Update UI for the new mode
         self._refresh_disabled_tooltips()
         self._refresh_tab_statuses()
+        self._refresh_mask_generation_ui()
+        self._refresh_analysis_options_ui()
+        self._refresh_heatmap_selector_ui()
+        self._refresh_image_card_ui()
     
     def _on_upload_images_clicked(self):
         """Open file dialog to select multiple images."""
@@ -2583,6 +2595,7 @@ class MainWindow(QMainWindow):
         card.load_requested.connect(self._on_card_load_requested)
         card.move_requested.connect(self._on_card_move_requested)
         card.after_toggled.connect(self._on_image_after_toggled)
+        card.invert_y_checkbox.toggled.connect(lambda checked: self._on_invert_y_toggled(image_id, checked))
         
         self.load_image_cards[image_id] = card
         self.image_cards_area.add_card(card)
@@ -2617,6 +2630,11 @@ class MainWindow(QMainWindow):
             self._publish_loaded_state()
         else:
             self._update_load_tab_state()
+    
+    def _on_invert_y_toggled(self, image_id: str, checked: bool):
+        """Update the invert_y flag for a loaded image."""
+        if image_id in self.images:
+            self.images[image_id].invert_y = checked
     
     def _remove_unselected_images(self):
         """Remove every image card that is marked as neither before nor after."""
@@ -3519,9 +3537,19 @@ class MainWindow(QMainWindow):
         self.mask_threshold_slider.setFixedHeight(18)
         self.mask_threshold_label = QLabel("Luminance threshold: 80")
         self.mask_threshold_slider.setEnabled(True)
-        self.mask_threshold_slider.valueChanged.connect(
-            lambda value: self.mask_threshold_label.setText(f"Luminance threshold: {value}")
-        )
+        
+        def update_threshold_label(value):
+            """Update threshold label, with mode-aware messaging."""
+            if self.analysis_mode == AnalysisMode.NORMAL_MAPS:
+                self.mask_threshold_label.setText(
+                    "Mask generation disabled in Normal Maps mode. Import a mask to use it."
+                )
+                self.mask_threshold_label.setStyleSheet("color: #808080; font-style: italic;")
+            else:
+                self.mask_threshold_label.setText(f"Luminance threshold: {value}")
+                self.mask_threshold_label.setStyleSheet("")
+        
+        self.mask_threshold_slider.valueChanged.connect(update_threshold_label)
         settings_layout.addWidget(self.mask_threshold_label)
         settings_layout.addLayout(self._slider_with_editor(self.mask_threshold_slider, 80))
 
@@ -3817,6 +3845,80 @@ class MainWindow(QMainWindow):
                 self.heatmap_grid_slider_y.setEnabled(True)
         self._refresh_disabled_tooltips()
 
+    def _refresh_mask_generation_ui(self):
+        """Update Tab 2 (mask generation) UI state based on analysis mode."""
+        is_normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
+        
+        if not hasattr(self, "use_mask_checkbox"):
+            return
+        
+        # In Normal Maps mode, disable the "Use mask" checkbox but keep it visible
+        # Keep mask import enabled
+        self.use_mask_checkbox.setEnabled(not is_normal_maps)
+        
+        # Disable all mask generation controls in Normal Maps mode
+        controls_to_disable = [
+            "luminance_radio", "colour_radio",
+            "mask_threshold_slider", "reference_weight_slider", "mask_border_slider",
+        ]
+        
+        for control_name in controls_to_disable:
+            if hasattr(self, control_name):
+                getattr(self, control_name).setEnabled(not is_normal_maps)
+        
+        # Show informative message when disabled
+        if is_normal_maps:
+            if hasattr(self, "mask_threshold_label"):
+                self.mask_threshold_label.setText(
+                    "Mask generation disabled in Normal Maps mode. Import a mask to use it."
+                )
+                self.mask_threshold_label.setStyleSheet("color: #808080; font-style: italic;")
+
+    def _refresh_analysis_options_ui(self):
+        """Update Tab 4 (analysis options) UI to show metrics for Normal Maps mode or color spaces for COLOR_IMAGES."""
+        is_normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
+        
+        if not hasattr(self, "mean_options_container"):
+            return
+        
+        # Hide color space controls in Normal Maps mode, show normal map metrics
+        if hasattr(self, "rgb_comparison_checkbox"):
+            self.rgb_comparison_checkbox.setVisible(not is_normal_maps)
+        if hasattr(self, "lab_comparison_checkbox"):
+            self.lab_comparison_checkbox.setVisible(not is_normal_maps)
+        if hasattr(self, "srgb_scale_label"):
+            self.srgb_scale_label.setVisible(not is_normal_maps)
+        if hasattr(self, "srgb_scale_slider"):
+            self.srgb_scale_slider.setVisible(not is_normal_maps)
+        if hasattr(self, "srgb_scale_input"):
+            self.srgb_scale_input.setVisible(not is_normal_maps)
+        
+        # Hide CEILAB controls in Normal Maps mode
+        for attr, (label, title, slider, line_edit) in getattr(self, "ceilab_scale_controls", {}).items():
+            label.setVisible(not is_normal_maps)
+            slider.setVisible(not is_normal_maps)
+            line_edit.setVisible(not is_normal_maps)
+        
+        # Show normal map metrics container in Normal Maps mode
+        if hasattr(self, "normal_map_metrics_container"):
+            self.normal_map_metrics_container.setVisible(is_normal_maps)
+
+    def _refresh_heatmap_selector_ui(self):
+        """Update Tab 5 (heatmaps) UI to show metric dropdown for Normal Maps mode."""
+        is_normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
+        
+        if hasattr(self, "heatmap_metric_selector"):
+            self.heatmap_metric_selector.setVisible(is_normal_maps)
+
+    def _refresh_image_card_ui(self):
+        """Show/hide Invert Y checkbox on image cards based on analysis mode."""
+        is_normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
+        
+        # Update all existing image cards
+        for card in self.image_cards_area.cards():
+            if hasattr(card, "invert_y_checkbox"):
+                card.invert_y_checkbox.setVisible(is_normal_maps)
+
     def _create_analysis_options_tab(self):
         """Tab 4: configure and run the analysis, with the report beside the settings."""
         page = QWidget()
@@ -4021,6 +4123,99 @@ class MainWindow(QMainWindow):
             self._add_scale_reset_button(row, attr, slider, line_edit)
             mean_layout.addLayout(row)
             self.ceilab_scale_controls[attr] = (label, title, slider, line_edit)
+
+        self._add_options_heading(mean_layout, "Normal map metrics")
+        self.normal_map_metrics_container = QWidget()
+        normal_map_metrics_layout = QVBoxLayout(self.normal_map_metrics_container)
+        normal_map_metrics_layout.setContentsMargins(0, 0, 0, 0)
+        normal_map_metrics_layout.setSpacing(6)
+        
+        # Roughness metric
+        self.roughness_enabled_checkbox = QCheckBox("Roughness (ΔV)")
+        self.roughness_enabled_checkbox.setToolTip("Measure surface smoothness via spherical variance")
+        self.roughness_enabled_checkbox.setChecked(self.analysis_options.roughness_enabled)
+        self.roughness_enabled_checkbox.toggled.connect(
+            lambda checked: self.analysis_options.sync_from_ui(roughness_enabled=checked)
+        )
+        normal_map_metrics_layout.addWidget(self.roughness_enabled_checkbox)
+        
+        roughness_window_row = QHBoxLayout()
+        roughness_window_row.addWidget(QLabel("Roughness Window Size:"))
+        self.roughness_window_spinbox = QSpinBox()
+        self.roughness_window_spinbox.setToolTip("Local window size (must be odd)")
+        self.roughness_window_spinbox.setRange(3, 51)
+        self.roughness_window_spinbox.setSingleStep(2)
+        self.roughness_window_spinbox.setValue(self.analysis_options.roughness_window_size)
+        self.roughness_window_spinbox.valueChanged.connect(
+            lambda value: self.analysis_options.sync_from_ui(roughness_window_size=value)
+        )
+        roughness_window_row.addWidget(self.roughness_window_spinbox)
+        roughness_window_row.addStretch()
+        normal_map_metrics_layout.addLayout(roughness_window_row)
+        
+        # Macro-Tilt metric
+        self.macro_tilt_enabled_checkbox = QCheckBox("Macro-Tilt (Δα)")
+        self.macro_tilt_enabled_checkbox.setToolTip("Measure surface tilt angle (cockle)")
+        self.macro_tilt_enabled_checkbox.setChecked(self.analysis_options.macro_tilt_enabled)
+        self.macro_tilt_enabled_checkbox.toggled.connect(
+            lambda checked: self.analysis_options.sync_from_ui(macro_tilt_enabled=checked)
+        )
+        normal_map_metrics_layout.addWidget(self.macro_tilt_enabled_checkbox)
+        
+        macro_tilt_sigma_row = QHBoxLayout()
+        self.macro_tilt_sigma_label = QLabel(f"Macro Smoothing Sigma: {self.analysis_options.macro_tilt_sigma:.1f} px")
+        macro_tilt_sigma_row.addWidget(self.macro_tilt_sigma_label)
+        self.macro_tilt_sigma_slider = QSlider(Qt.Horizontal)
+        self.macro_tilt_sigma_slider.setToolTip("Gaussian smoothing sigma (pixels)")
+        self.macro_tilt_sigma_slider.setRange(0, 100)
+        self.macro_tilt_sigma_slider.setValue(int(self.analysis_options.macro_tilt_sigma))
+        self.macro_tilt_sigma_slider.setFixedHeight(18)
+        
+        def update_macro_tilt_sigma(value):
+            self.analysis_options.macro_tilt_sigma = float(value)
+            self.macro_tilt_sigma_label.setText(f"Macro Smoothing Sigma: {value:.1f} px")
+        
+        self.macro_tilt_sigma_slider.valueChanged.connect(update_macro_tilt_sigma)
+        macro_tilt_sigma_row.addWidget(self.macro_tilt_sigma_slider)
+        normal_map_metrics_layout.addLayout(macro_tilt_sigma_row)
+        
+        # Mean Curvature metric
+        self.curvature_enabled_checkbox = QCheckBox("Mean Curvature (Δ|H|)")
+        self.curvature_enabled_checkbox.setToolTip("Measure relief and embossing changes")
+        self.curvature_enabled_checkbox.setChecked(self.analysis_options.curvature_enabled)
+        self.curvature_enabled_checkbox.toggled.connect(
+            lambda checked: self.analysis_options.sync_from_ui(curvature_enabled=checked)
+        )
+        normal_map_metrics_layout.addWidget(self.curvature_enabled_checkbox)
+        
+        # Angular Deviation metric
+        self.angular_deviation_enabled_checkbox = QCheckBox("Angular Deviation (θ)")
+        self.angular_deviation_enabled_checkbox.setToolTip("Measure surface orientation change (degrees)")
+        self.angular_deviation_enabled_checkbox.setChecked(self.analysis_options.angular_deviation_enabled)
+        self.angular_deviation_enabled_checkbox.toggled.connect(
+            lambda checked: self.analysis_options.sync_from_ui(angular_deviation_enabled=checked)
+        )
+        normal_map_metrics_layout.addWidget(self.angular_deviation_enabled_checkbox)
+        
+        angular_deviation_sigma_row = QHBoxLayout()
+        self.angular_deviation_sigma_label = QLabel(f"Pre-blur Sigma: {self.analysis_options.angular_deviation_blur_sigma:.1f} px")
+        angular_deviation_sigma_row.addWidget(self.angular_deviation_sigma_label)
+        self.angular_deviation_sigma_slider = QSlider(Qt.Horizontal)
+        self.angular_deviation_sigma_slider.setToolTip("Pre-compute smoothing sigma (pixels)")
+        self.angular_deviation_sigma_slider.setRange(0, 50)
+        self.angular_deviation_sigma_slider.setValue(int(self.analysis_options.angular_deviation_blur_sigma))
+        self.angular_deviation_sigma_slider.setFixedHeight(18)
+        
+        def update_angular_deviation_sigma(value):
+            self.analysis_options.angular_deviation_blur_sigma = float(value)
+            self.angular_deviation_sigma_label.setText(f"Pre-blur Sigma: {value:.1f} px")
+        
+        self.angular_deviation_sigma_slider.valueChanged.connect(update_angular_deviation_sigma)
+        angular_deviation_sigma_row.addWidget(self.angular_deviation_sigma_slider)
+        normal_map_metrics_layout.addLayout(angular_deviation_sigma_row)
+        
+        self.normal_map_metrics_container.setVisible(False)
+        mean_layout.addWidget(self.normal_map_metrics_container)
 
         heatmap_group, heatmap_layout = self._make_settings_group("Per-pixel (heatmap)")
         options_layout.addWidget(heatmap_group)
@@ -4679,6 +4874,17 @@ class MainWindow(QMainWindow):
             settings_layout.addWidget(radio)
             self.heatmap_region_buttons[name.lower()] = radio
         self.heatmap_region_buttons["both"].setChecked(True)
+        
+        self._add_options_heading(settings_layout, "Metric (Normal Maps only)")
+        self.heatmap_metric_selector = QComboBox()
+        self.heatmap_metric_selector.setToolTip("Select which normal map metric to display")
+        self._selected_heatmap_metric = "roughness"
+        for key, metadata in NORMAL_MAP_HEATMAP_METRICS.items():
+            self.heatmap_metric_selector.addItem(metadata["label"], key)
+        self.heatmap_metric_selector.currentIndexChanged.connect(self._on_heatmap_metric_changed)
+        self.heatmap_metric_selector.setVisible(False)
+        settings_layout.addWidget(self.heatmap_metric_selector)
+        
         settings_scroll, settings_column = self._make_settings_scroll()
         settings_column.addWidget(settings)
         points_group, points_layout = self._make_settings_group("Points")
@@ -5157,6 +5363,11 @@ class MainWindow(QMainWindow):
                 self, "Image range unavailable",
                 "The selected regions contain no pixels for: " + ", ".join(sorted(set(unavailable))),
             )
+
+    def _on_heatmap_metric_changed(self, index):
+        """Handle selection of a different normal map metric for display."""
+        self._selected_heatmap_metric = self.heatmap_metric_selector.currentData()
+        self._display_heatmap()
 
     def _display_heatmap(self):
         if self._heatmap_display_locked:
