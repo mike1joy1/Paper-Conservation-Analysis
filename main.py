@@ -1888,6 +1888,63 @@ class MainWindow(QMainWindow):
         action_bar = QFrame()
         action_bar.setObjectName("workflowActionBar")
         action_bar.setMinimumHeight(42)
+        action_bar.setStyleSheet(self._action_bar_style())
+        self._action_bars = getattr(self, "_action_bars", []) + [action_bar]
+        actions = QHBoxLayout(action_bar)
+        actions.setContentsMargins(9, 5, 9, 5)
+        actions.setSpacing(6)
+        actions.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        page_layout.addWidget(action_bar)
+
+        columns = QHBoxLayout()
+        columns.setContentsMargins(9, 9, 9, 9)
+        columns.setSpacing(9)
+        page_layout.addLayout(columns, 1)
+        settings = QWidget()
+        settings.setFixedWidth(250)
+        settings_layout = QVBoxLayout(settings)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setAlignment(Qt.AlignTop)
+        content_frame = QFrame()
+        content_frame.setObjectName("tabViewport")
+        content_frame.setStyleSheet(
+            "#tabViewport { background: palette(base); border: 1px solid palette(mid); border-radius: 6px; }"
+        )
+        content_layout = QVBoxLayout(content_frame)
+        content_layout.setContentsMargins(10, 10, 10, 10)
+        columns.addWidget(settings)
+        columns.addWidget(content_frame, 1)
+        self._tint_content_frame(content_layout)
+        return settings_layout, actions, content_layout
+
+    def changeEvent(self, event):
+        """Re-resolve palette-dependent stylesheets when the system light/dark theme changes."""
+        super().changeEvent(event)
+        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange, QEvent.ThemeChange):
+            if not getattr(self, "_theme_refresh_pending", False):
+                self._theme_refresh_pending = True
+                QTimer.singleShot(100, self._refresh_theme)
+
+    def _refresh_theme(self):
+        try:
+            self._apply_theme_refresh()
+        finally:
+            self._theme_refresh_pending = False
+
+    def _apply_theme_refresh(self):
+        for bar in getattr(self, "_action_bars", []):
+            bar.setStyleSheet(self._action_bar_style())
+        for frame in self.findChildren(QFrame, "tabViewport"):
+            self._tint_content_frame(frame.layout())
+        # Widgets under a stylesheet cache their palette, so re-apply every stylesheet.
+        for widget in [self] + self.findChildren(QWidget):
+            sheet = widget.styleSheet()
+            if sheet:
+                widget.setStyleSheet("")
+                widget.setStyleSheet(sheet)
+            widget.update()
+
+    def _action_bar_style(self):
         palette = self.palette()
         button_colour = palette.button().color()
         highlight_colour = palette.highlight().color()
@@ -1903,7 +1960,7 @@ class MainWindow(QMainWindow):
         primary_background = blend(button_colour, highlight_colour, 0.4)
         primary_border = blend(button_colour, highlight_colour, 0.6)
         disabled_text = blend(window_colour, text_colour, 0.65)
-        action_bar.setStyleSheet(
+        return (
             "QFrame#workflowActionBar { background: palette(alternate-base); "
             "border-bottom: 1px solid palette(mid); }"
             "QFrame#workflowActionBar QPushButton { background: palette(button); "
