@@ -1602,6 +1602,8 @@ class MainWindow(QMainWindow):
             return "automatic alignment is not yet available"
         if hasattr(self, "export_csv_button") and widget is self.export_csv_button:
             return "run analysis to create a report"
+        if hasattr(self, "export_points_button") and widget is self.export_points_button:
+            return "add a point on the heatmap first" if self.heatmaps else "run per-pixel analysis first"
         if hasattr(self, "export_heatmaps_button") and widget is self.export_heatmaps_button:
             return "heatmap export is in progress" if self._heatmap_export_thread else "run per-pixel analysis first"
         if self._loading_thread is not None:
@@ -4041,8 +4043,13 @@ class MainWindow(QMainWindow):
     def _update_export_actions(self):
         self.export_csv_button.setEnabled(self._analysis_result is not None)
         self.export_heatmaps_button.setEnabled(bool(self.heatmaps) and self._heatmap_export_thread is None)
+        self._update_export_points_button()
         if hasattr(self, "_base_control_tooltips"):
             self._refresh_disabled_tooltips()
+
+    def _update_export_points_button(self):
+        if hasattr(self, "export_points_button"):
+            self.export_points_button.setEnabled(bool(self.heatmaps) and bool(getattr(self, "_heatmap_points", None)))
 
     def _export_analysis_csv(self):
         if self._analysis_result is None:
@@ -4192,6 +4199,187 @@ class MainWindow(QMainWindow):
             self.unified_progress_label.setText(f"Exported report to {path}.")
         else:
             QMessageBox.information(self, "CSV exported", f"Exported report to {path}.")
+
+    def _export_heatmap_points(self):
+        if not self.heatmaps or not self._heatmap_points:
+            return
+        points = list(self._heatmap_points)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Export points CSV")
+        dialog.resize(480, 560)
+        layout = QVBoxLayout(dialog)
+
+        def checkable_list(title, entries):
+            layout.addWidget(QLabel(title))
+            widget = QListWidget()
+            for label in entries:
+                item = QListWidgetItem(label)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked)
+                widget.addItem(item)
+            widget.setMaximumHeight(140)
+            layout.addWidget(widget)
+            return widget
+
+        point_list = checkable_list("Points to export:", [
+            f"Point {index} (x {p['x']}, y {p['y']}, radius {p['r']})" for index, p in enumerate(points, start=1)
+        ])
+        metrics = [metric for metric in HEATMAP_METRICS if metric in self.heatmaps]
+        heatmap_list = checkable_list("Heatmaps to draw values from:", metrics)
+        sd_checkbox = QCheckBox("Include SD")
+        sd_checkbox.setChecked(True)
+        layout.addWidget(QLabel("Masks (one row per point for each):"))
+        mask_row = QHBoxLayout()
+        mask_checkboxes = {}
+        for region, label in (("paper", "Paper"), ("ink", "Ink"), ("both", "Both")):
+            checkbox = QCheckBox(label)
+            checkbox.setChecked(region == self._heatmap_region())
+            checkbox.setEnabled(self.heatmap_masks is not None)
+            mask_checkboxes[region] = checkbox
+            mask_row.addWidget(checkbox)
+        mask_row.addStretch()
+        layout.addLayout(mask_row)
+        if self.heatmap_masks is None:
+            layout.addWidget(QLabel("No masks were used, so all pixels are included."))
+        before_after_checkbox = QCheckBox("Include before and after data for channel changes")
+        before_after_checkbox.setChecked(True)
+        all_columns_checkbox = QCheckBox("Export all columns (blank where there is no data)")
+        for checkbox in (sd_checkbox, before_after_checkbox, all_columns_checkbox):
+            layout.addWidget(checkbox)
+        path_row = QHBoxLayout()
+        path_input = QLineEdit()
+        path_input.setPlaceholderText("CSV file path")
+        first_before = next(iter(self._before_ids()), None)
+        first_path = getattr(self.images.get(first_before), "file_path", None)
+        if first_path and self._analysis_time is not None:
+            path_input.setText(str(
+                Path(first_path).parent / "PCA_Results" / f"PCA_Points_{self._analysis_time:%Y%m%d_%H%M%S}.csv"
+            ))
+        browse = QPushButton("Browse…")
+
+        def choose_path():
+            path, _ = QFileDialog.getSaveFileName(
+                dialog, "Export points CSV", path_input.text(), "CSV files (*.csv)",
+                options=QFileDialog.Option.DontConfirmOverwrite,
+            )
+            if path:
+                path_input.setText(path)
+
+        browse.clicked.connect(choose_path)
+        path_row.addWidget(path_input, 1)
+        path_row.addWidget(browse)
+        layout.addLayout(path_row)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        selection = {}
+
+        def checked_indices(widget):
+            return [i for i in range(widget.count()) if widget.item(i).checkState() == Qt.Checked]
+
+        def accept_export():
+            text = path_input.text().strip()
+            if not text or "\x00" in text:
+                QMessageBox.warning(dialog, "Missing file", "Choose a CSV file path.")
+                return
+            path = Path(text)
+            if not path.suffix:
+                path = path.with_suffix(".csv")
+            if path.parent.name == "PCA_Results" and not path.parent.exists() and path.parent.parent.is_dir():
+                path.parent.mkdir()
+            if not path.name or path.is_dir() or path.suffix.lower() != ".csv" or not path.parent.is_dir():
+                QMessageBox.warning(dialog, "Invalid file", "Choose a CSV file in an existing folder.")
+                return
+            chosen_points, chosen_metrics = checked_indices(point_list), checked_indices(heatmap_list)
+            if not chosen_points or not chosen_metrics:
+                QMessageBox.warning(dialog, "Nothing selected", "Select at least one point and one heatmap.")
+                return
+            if self.heatmap_masks is not None and not any(box.isChecked() for box in mask_checkboxes.values()):
+                QMessageBox.warning(dialog, "Nothing selected", "Select at least one mask.")
+                return
+            if path.exists() and QMessageBox.question(
+                dialog, "Overwrite CSV?", f"{path} already exists. Replace it?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+            selection.update(
+                path=path, points=chosen_points, metrics=[metrics[i] for i in chosen_metrics],
+                regions=[region for region, box in mask_checkboxes.items() if box.isChecked()],
+            )
+            dialog.accept()
+
+        buttons.accepted.connect(accept_export)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        include_sd = sd_checkbox.isChecked()
+        include_before_after = before_after_checkbox.isChecked()
+        absolute = self.heatmap_absolute_checkbox.isChecked()
+
+        def region_mask(region):
+            if self.heatmap_masks is None:
+                return None
+            paper, ink = self.heatmap_masks
+            return paper if region == "paper" else ink if region == "ink" else paper | ink
+
+        def cells(point, metric, mask):
+            """Return [(column suffix, value)] pairs for one point and heatmap, using None for missing data."""
+            values = self.heatmaps[metric]
+            if metric not in CHANNEL_METRICS:
+                parts = [("", self._heatmap_point_value(point, values, mask))]
+            else:
+                if absolute:
+                    values = np.abs(values)
+                parts = []
+                channel = self.heatmap_channels.get(metric)
+                if include_before_after:
+                    for position, name in enumerate(("before", "after")):
+                        parts.append((f" ({name})", self._heatmap_point_value(point, channel[position], mask)
+                                      if channel is not None else None))
+                parts.append((" (change)", self._heatmap_point_value(point, values, mask)))
+            return parts
+
+        headers = ["Point", "x pixel", "y pixel", "radius", "Mask"]
+        rows = []
+        value_headers = []
+        regions = selection["regions"] if self.heatmap_masks is not None else [None]
+        for index in selection["points"]:
+            point = points[index]
+            for region in regions:
+                mask = region_mask(region)
+                row = {
+                    "Point": index + 1, "x pixel": point["x"], "y pixel": point["y"], "radius": point["r"],
+                    "Mask": "None" if region is None else region.capitalize(),
+                }
+                for metric in selection["metrics"]:
+                    for suffix, stats in cells(point, metric, mask):
+                        name = metric + suffix
+                        if name not in value_headers:
+                            value_headers.append(name)
+                        row[name] = "" if stats is None else f"{stats[0]:.6g}"
+                        if include_sd:
+                            row[name + " SD"] = "" if stats is None else f"{stats[1]:.6g}"
+                            if name + " SD" not in value_headers:
+                                value_headers.insert(value_headers.index(name) + 1, name + " SD")
+                rows.append(row)
+        if not all_columns_checkbox.isChecked():
+            value_headers = [name for name in value_headers if any(row.get(name, "") != "" for row in rows)]
+        headers += value_headers
+
+        path = selection["path"]
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as file:
+                writer = csv.writer(file)
+                writer.writerow(headers)
+                for row in rows:
+                    writer.writerow([_csv_cell(row.get(name, "")) for name in headers])
+        except (OSError, csv.Error) as exc:
+            QMessageBox.critical(self, "CSV export failed", f"Unable to export {path}:\n{exc}")
+            return
+        if self._progress_cancel is None:
+            self.unified_progress_label.setText(f"Exported points to {path}.")
+        else:
+            QMessageBox.information(self, "CSV exported", f"Exported points to {path}.")
 
     def _export_heatmaps(self):
         if not self.heatmaps or self._heatmap_export_thread is not None:
@@ -4398,6 +4586,11 @@ class MainWindow(QMainWindow):
         self.export_heatmaps_button.setEnabled(False)
         self.export_heatmaps_button.clicked.connect(self._export_heatmaps)
         actions.addWidget(self.export_heatmaps_button)
+        self.export_points_button = QPushButton("Export points CSV")
+        self.export_points_button.setToolTip("Choose points and heatmaps to export their values to a CSV file.")
+        self.export_points_button.setEnabled(False)
+        self.export_points_button.clicked.connect(self._export_heatmap_points)
+        actions.addWidget(self.export_points_button)
         settings, settings_layout = self._make_settings_group("Heatmap settings")
 
         self._heatmap_display_locked = False
@@ -5133,6 +5326,7 @@ class MainWindow(QMainWindow):
                 "#pointCard { border: 2px solid #ffb000; }" if point is self._selected_heatmap_point else ""
             )
         self.heatmap_no_points_label.setVisible(not self._heatmap_points)
+        self._update_export_points_button()
         selected = (
             self._heatmap_points.index(self._selected_heatmap_point)
             if self._selected_heatmap_point in self._heatmap_points else None
