@@ -28,7 +28,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QSize, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFontDatabase
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFontDatabase
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -79,7 +79,7 @@ from paperdiff.loading import load_image
 from paperdiff.stats import verdict_for_region
 from paperdiff.workflow import (
     TABLE_COLUMNS, IMAGE_DATA_COLUMNS, analysis_table, image_data_table,
-    describe_region_change, heatmap_report_statistics, image_analysis,
+    describe_region_change, heatmap_display_statistics, image_analysis,
 )
 
 
@@ -321,9 +321,8 @@ class AnalysisThread(QThread):
                         _as_bool_mask(self.options.int_ink_mask),
                     )
                 self._start_task("Summarising heatmap statistics")
-                self.heatmap_statistics = heatmap_report_statistics(
-                    self.before_images, self.after_images, self.options, self.heatmap_masks,
-                    self.result, check_cancelled=self._check_cancelled,
+                self.heatmap_statistics = heatmap_display_statistics(
+                    self.heatmaps, self.heatmap_masks, check_cancelled=self._check_cancelled,
                 )
             self._check_cancelled()
         except AnalysisCancelled:
@@ -436,9 +435,12 @@ class ZoomableLabel(QLabel):
 
     clicked = Signal()
 
-    def __init__(self, text="", minimum_fit_ratio=1.0):
+    FREE_PAN_VISIBLE_MARGIN = 64
+
+    def __init__(self, text="", minimum_fit_ratio=1.0, free_pan=False):
         """Initialise the preview image, viewport, zoom, and pan state."""
         super().__init__(text)
+        self._free_pan = free_pan
         self._base_pixmap = QPixmap()
         self._zoom_factor = 1.0
         self._auto_fit_zoom = True
@@ -446,6 +448,11 @@ class ZoomableLabel(QLabel):
         self._fixed_viewport = QSize(320, 240)
         self._pan_x = 0.0
         self._pan_y = 0.0
+        self._panning = False
+        self._pan_start_x = 0.0
+        self._pan_start_y = 0.0
+        self._pan_start_pos_x = 0.0
+        self._pan_start_pos_y = 0.0
         self.setMinimumSize(120, 80)
 
     def sizeHint(self):
@@ -457,11 +464,18 @@ class ZoomableLabel(QLabel):
         return QSize(120, 80)
 
     def _clamp_pan(self, viewport: QSize, scaled_width: int, scaled_height: int, pan_x: float | None = None, pan_y: float | None = None):
-        """Keep the scaled image centred or within the viewport edges."""
+        """Keep the image centred or within the viewport edges; in free-pan mode only keep part of it visible."""
         if pan_x is None:
             pan_x = self._pan_x
         if pan_y is None:
             pan_y = self._pan_y
+
+        if self._free_pan:
+            margin_x = min(self.FREE_PAN_VISIBLE_MARGIN, scaled_width, viewport.width())
+            margin_y = min(self.FREE_PAN_VISIBLE_MARGIN, scaled_height, viewport.height())
+            pan_x = min(viewport.width() - margin_x, max(margin_x - scaled_width, pan_x))
+            pan_y = min(viewport.height() - margin_y, max(margin_y - scaled_height, pan_y))
+            return pan_x, pan_y
 
         if scaled_width <= viewport.width():
             pan_x = (viewport.width() - scaled_width) / 2.0
@@ -520,11 +534,15 @@ class ZoomableLabel(QLabel):
         return max(0.05, min(12.0, fit_factor))
 
     def _apply_fit_zoom(self):
-        """Default to the maximum zoom-out state so the whole image stays visible."""
+        """Default to the maximum zoom-out state so the whole image stays visible and centred."""
         fit_zoom = self._fit_zoom_for_viewport()
         self._zoom_factor = max(0.05, min(12.0, fit_zoom))
         self._pan_x = 0.0
         self._pan_y = 0.0
+        if self._free_pan and self._base_pixmap is not None and not self._base_pixmap.isNull():
+            viewport = self._fixed_viewport if self._fixed_viewport.width() > 0 and self._fixed_viewport.height() > 0 else self.size()
+            self._pan_x = (viewport.width() - self._base_pixmap.width() * self._zoom_factor) / 2.0
+            self._pan_y = (viewport.height() - self._base_pixmap.height() * self._zoom_factor) / 2.0
 
     def _render_centered_pixmap(self, source_pixmap: QPixmap, viewport: QSize) -> QPixmap:
         """Paint the image inside the viewport and keep the current pan/zoom anchored."""
@@ -534,19 +552,26 @@ class ZoomableLabel(QLabel):
         if source_pixmap.isNull() or viewport.width() <= 0 or viewport.height() <= 0:
             return canvas
 
-        scaled = source_pixmap.scaled(
-            QSize(max(1, int(source_pixmap.width() * self._zoom_factor)), max(1, int(source_pixmap.height() * self._zoom_factor))),
-            Qt.KeepAspectRatio,
-            Qt.SmoothTransformation,
-        )
-
-        if scaled.width() <= 0 or scaled.height() <= 0:
-            return canvas
-
-        self._pan_x, self._pan_y = self._clamp_pan(viewport, scaled.width(), scaled.height())
+        scaled_width = max(1, int(source_pixmap.width() * self._zoom_factor))
+        scaled_height = max(1, int(source_pixmap.height() * self._zoom_factor))
+        self._pan_x, self._pan_y = self._clamp_pan(viewport, scaled_width, scaled_height)
         painter = QPainter(canvas)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        painter.drawPixmap(int(round(self._pan_x)), int(round(self._pan_y)), scaled)
+        if scaled_width * scaled_height <= 16_000_000:
+            scaled = source_pixmap.scaled(QSize(scaled_width, scaled_height), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            painter.drawPixmap(int(round(self._pan_x)), int(round(self._pan_y)), scaled)
+        else:
+            # Scaling the whole image at high zoom can exhaust memory and freeze the app, so draw only the visible part.
+            left = max(0.0, -self._pan_x)
+            top = max(0.0, -self._pan_y)
+            right = min(float(scaled_width), viewport.width() - self._pan_x)
+            bottom = min(float(scaled_height), viewport.height() - self._pan_y)
+            if right > left and bottom > top:
+                target = QRectF(self._pan_x + left, self._pan_y + top, right - left, bottom - top)
+                zoom_x = scaled_width / source_pixmap.width()
+                zoom_y = scaled_height / source_pixmap.height()
+                source = QRectF(left / zoom_x, top / zoom_y, (right - left) / zoom_x, (bottom - top) / zoom_y)
+                painter.drawPixmap(target, source_pixmap, source)
         painter.end()
         return canvas
 
@@ -593,8 +618,11 @@ class ZoomableLabel(QLabel):
 
         anchor_x = cursor_x - self._pan_x
         anchor_y = cursor_y - self._pan_y
-        anchor_u = max(0.0, min(1.0, anchor_x / old_scaled_width))
-        anchor_v = max(0.0, min(1.0, anchor_y / old_scaled_height))
+        anchor_u = anchor_x / old_scaled_width
+        anchor_v = anchor_y / old_scaled_height
+        if not self._free_pan:
+            anchor_u = max(0.0, min(1.0, anchor_u))
+            anchor_v = max(0.0, min(1.0, anchor_v))
 
         new_scaled_width = max(1, int(self._base_pixmap.width() * new_zoom))
         new_scaled_height = max(1, int(self._base_pixmap.height() * new_zoom))
@@ -607,9 +635,48 @@ class ZoomableLabel(QLabel):
         event.accept()
 
     def mousePressEvent(self, event):
-        """Emit a click before passing the mouse event to the label."""
+        """Start panning on middle or right mouse button, emit click on left button."""
+        if event.button() == Qt.MiddleButton or event.button() == Qt.RightButton:
+            if self._base_pixmap is not None and not self._base_pixmap.isNull():
+                self._panning = True
+                self._pan_start_x = self._pan_x
+                self._pan_start_y = self._pan_y
+                self._pan_start_pos_x = event.position().x()
+                self._pan_start_pos_y = event.position().y()
+                event.accept()
+                return
+        
         self.clicked.emit()
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        """Pan the image while dragging with middle or right mouse button."""
+        if self._panning:
+            delta_x = event.position().x() - self._pan_start_pos_x
+            delta_y = event.position().y() - self._pan_start_pos_y
+            
+            new_pan_x = self._pan_start_x + delta_x
+            new_pan_y = self._pan_start_y + delta_y
+            
+            viewport = self.size()
+            scaled_width = max(1, int(self._base_pixmap.width() * self._zoom_factor))
+            scaled_height = max(1, int(self._base_pixmap.height() * self._zoom_factor))
+            
+            self._pan_x, self._pan_y = self._clamp_pan(viewport, scaled_width, scaled_height, new_pan_x, new_pan_y)
+            self._refresh_zoomed_pixmap()
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        """Stop panning when releasing middle or right mouse button."""
+        if event.button() == Qt.MiddleButton or event.button() == Qt.RightButton:
+            if self._panning:
+                self._panning = False
+                event.accept()
+                return
+        
+        super().mouseReleaseEvent(event)
 
     def clear(self):
         """Clear the source image and reset zoom and pan."""
@@ -617,6 +684,7 @@ class ZoomableLabel(QLabel):
         self._zoom_factor = 1.0
         self._pan_x = 0.0
         self._pan_y = 0.0
+        self._panning = False
         super().clear()
 
 
@@ -624,24 +692,46 @@ class HeatmapPreview(ZoomableLabel):
     """A zoomable heatmap with statistics fixed over the viewport."""
 
     def __init__(self):
-        super().__init__("No per-pixel heatmaps available.", minimum_fit_ratio=0.05)
+        super().__init__("No per-pixel heatmaps available.", minimum_fit_ratio=0.05, free_pan=True)
         self.statistics_label = QLabel()
         self.statistics_label.setTextFormat(Qt.PlainText)
-        self.statistics_label.setWordWrap(True)
-        self.statistics_label.setMaximumWidth(360)
         self.statistics_label.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.statistics_label.setStyleSheet(
-            "background: rgba(0, 0, 0, 190); color: white; border: none; padding: 6px;"
+            "background: rgba(0, 0, 0, 190); color: white; border: none; padding: 2px 6px;"
         )
         self.statistics_label.setToolTip(
-            "Report statistics for the selected region. Channel changes remain signed; "
-            "colour distances compare the region's mean colours."
+            "Average and standard deviation of the displayed heatmap over the selected region."
         )
         self.statistics_label.hide()
+        self.lock_symbol = ClickableSymbol()
+        self.lock_symbol.setText("🔓")
+        self.lock_symbol.setStyleSheet("background: transparent; border: none;")
+        symbol_font = QFont(QApplication.font())
+        symbol_font.setPointSizeF(self._overlay_point_size() * 1.3)
+        self.lock_symbol.setFont(symbol_font)
+        self.lock_notice = QLabel("Unlock display to view changes...")
+        self.lock_notice.setAttribute(Qt.WA_TransparentForMouseEvents)
+        notice_font = QFont(QApplication.font())
+        notice_font.setPointSizeF(self._overlay_point_size())
+        notice_font.setItalic(True)
+        self.lock_notice.setFont(notice_font)
+        self.lock_notice.setStyleSheet("background: transparent; border: none; color: #a0a0a0;")
+        self.lock_notice.hide()
+        lock_row = QHBoxLayout()
+        lock_row.addWidget(self.lock_symbol)
+        lock_row.addWidget(self.lock_notice)
+        lock_row.addStretch()
         overlay = QVBoxLayout(self)
         overlay.setContentsMargins(8, 8, 8, 8)
+        overlay.addLayout(lock_row)
         overlay.addStretch()
         overlay.addWidget(self.statistics_label, alignment=Qt.AlignRight | Qt.AlignBottom)
+
+    @staticmethod
+    def _overlay_point_size():
+        """Return a positive point size; the application font may be pixel-sized (point size -1)."""
+        size = QApplication.font().pointSizeF()
+        return size if size > 0 else 9.0
 
     def clear(self):
         self.statistics_label.hide()
@@ -651,7 +741,8 @@ class HeatmapPreview(ZoomableLabel):
 class ClickableLabel(ZoomableLabel):
     """A zoomable label that emits a click signal so the alignment viewer can cycle images."""
 
-    pass
+    def __init__(self, text=""):
+        super().__init__(text, minimum_fit_ratio=0.05, free_pan=True)
 
 
 class CardGridArea(QScrollArea):
@@ -1395,6 +1486,9 @@ class MainWindow(QMainWindow):
                 statuses[tab] = ("in_progress", "In progress: processing masks")
             elif tab is self.analysis_options_tab and self._analysis_thread is not None:
                 statuses[tab] = ("in_progress", "In progress: running analysis")
+            elif (tab is self.image_results_tab and self._analysis_thread is not None
+                  and self._analysis_thread.options.per_pixel_comparison):
+                statuses[tab] = ("in_progress", "In progress: generating heatmaps")
             elif not tab.isEnabled():
                 statuses[tab] = ("unavailable", "Unavailable: " + self._disabled_tab_reason(tab))
             elif tab is self.mask_tab:
@@ -3358,7 +3452,8 @@ class MainWindow(QMainWindow):
                 widget.setChecked(value)
                 widget.blockSignals(False)
 
-        if hasattr(self, "use_masks_checkbox"):
+        if hasattr(self, "mean_options_container"):
+            self.mean_options_container.setEnabled(options.mean_comparison)
             self.use_masks_checkbox.setEnabled(self.use_mask_checkbox.isChecked())
 
         if hasattr(self, "srgb_scale_slider"):
@@ -3522,6 +3617,15 @@ class MainWindow(QMainWindow):
         )
         mean_layout.addWidget(self.mean_comparison_checkbox)
 
+        # Everything below the checkbox lives in a container so it can be greyed out in one step.
+        self.mean_options_container = QWidget()
+        mean_options_layout = QVBoxLayout(self.mean_options_container)
+        mean_options_layout.setContentsMargins(0, 0, 0, 0)
+        mean_options_layout.setSpacing(6)
+        mean_layout.addWidget(self.mean_options_container)
+        mean_layout = mean_options_layout
+        self.mean_options_container.setEnabled(self.analysis_options.mean_comparison)
+        self.mean_comparison_checkbox.toggled.connect(self.mean_options_container.setEnabled)
         self.rgb_comparison_checkbox = QCheckBox("sRGB comparison")
         self.rgb_comparison_checkbox.setToolTip("Include sRGB colour statistics and mean comparisons in the report.")
         self.rgb_comparison_checkbox.setChecked(self.analysis_options.rgb_comparison)
@@ -4088,17 +4192,6 @@ class MainWindow(QMainWindow):
         self._heatmap_display_locked = False
         self._heatmap_display_dirty = False
         self._heatmap_fit_pending = False
-        lock_row = QHBoxLayout()
-        self.heatmap_lock_symbol = ClickableSymbol()
-        self.heatmap_lock_symbol.setText("🔓")
-        self.heatmap_lock_symbol.setToolTip("Click to lock the heatmap display.")
-        self.heatmap_lock_symbol.setAccessibleName("Lock heatmap display")
-        self.heatmap_lock_symbol.clicked.connect(self._toggle_heatmap_display_lock)
-        self.heatmap_lock_label = QLabel("Display unlocked")
-        lock_row.addWidget(self.heatmap_lock_symbol)
-        lock_row.addWidget(self.heatmap_lock_label)
-        lock_row.addStretch()
-        settings_layout.addLayout(lock_row)
 
         self._add_options_heading(settings_layout, "Region")
         self.heatmap_region_group = QButtonGroup(page)
@@ -4214,6 +4307,10 @@ class MainWindow(QMainWindow):
         selector.addWidget(reset_zoom)
         content.addLayout(selector)
         self.heatmap_preview = HeatmapPreview()
+        self.heatmap_lock_symbol = self.heatmap_preview.lock_symbol
+        self.heatmap_lock_symbol.setToolTip("Click to lock the heatmap display.")
+        self.heatmap_lock_symbol.setAccessibleName("Lock heatmap display")
+        self.heatmap_lock_symbol.clicked.connect(self._toggle_heatmap_display_lock)
         self.heatmap_preview.setAlignment(Qt.AlignCenter)
         self.heatmap_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.heatmap_preview.setMinimumSize(200, 120)
@@ -4239,7 +4336,7 @@ class MainWindow(QMainWindow):
             button = QPushButton(metric)
             button.setCheckable(True)
             button.setToolTip(f"Show the {metric} heatmap.")
-            button.clicked.connect(lambda checked=False, value=metric: self._select_heatmap(value))
+            button.clicked.connect(lambda checked=False, value=metric: self._heatmap_button_clicked(value))
             self.heatmap_button_row.addWidget(button)
             self.heatmap_buttons[metric] = button
         for radio in self.heatmap_region_buttons.values():
@@ -4260,6 +4357,13 @@ class MainWindow(QMainWindow):
             else:
                 self._reset_heatmap_zoom()
         self._update_export_actions()
+
+    def _heatmap_button_clicked(self, metric):
+        if metric == self.current_heatmap:
+            # Clicking the active metric un-checks its button; restore it without redrawing.
+            self.heatmap_buttons[metric].setChecked(True)
+            return
+        self._select_heatmap(metric)
 
     def _select_heatmap(self, metric):
         self.current_heatmap = metric
@@ -4459,6 +4563,22 @@ class MainWindow(QMainWindow):
         self.heatmap_mask_colour_button.setEnabled(self.heatmap_mask_mode.currentText() == "Manual colour")
         self._display_heatmap()
 
+    @property
+    def _heatmap_display_dirty(self):
+        return self._heatmap_display_dirty_value
+
+    @_heatmap_display_dirty.setter
+    def _heatmap_display_dirty(self, dirty):
+        self._heatmap_display_dirty_value = dirty
+        self._update_heatmap_lock_notice()
+
+    def _update_heatmap_lock_notice(self):
+        """Show the pending-changes notice only while the display is locked and out of date."""
+        if hasattr(self, "heatmap_preview"):
+            self.heatmap_preview.lock_notice.setVisible(
+                self._heatmap_display_locked and self._heatmap_display_dirty_value
+            )
+
     def _toggle_heatmap_display_lock(self):
         self._heatmap_display_locked = not self._heatmap_display_locked
         locked = self._heatmap_display_locked
@@ -4466,7 +4586,7 @@ class MainWindow(QMainWindow):
         action = "unlock" if locked else "lock"
         self.heatmap_lock_symbol.setToolTip(f"Click to {action} the heatmap display.")
         self.heatmap_lock_symbol.setAccessibleName(f"{action.capitalize()} heatmap display")
-        self.heatmap_lock_label.setText("Display locked" if locked else "Display unlocked")
+        self._update_heatmap_lock_notice()
         if locked or not self._heatmap_display_dirty:
             return
         unavailable = []
@@ -4532,21 +4652,11 @@ class MainWindow(QMainWindow):
             return
         self._preview_from_array(self.heatmap_preview, image)
         region_stats = self.heatmap_statistics.get(self._heatmap_region(), {})
-        if region_stats is None:
+        stats = region_stats.get(self._heatmap_scale_key())
+        if stats is None:
             text = "No included pixels"
         else:
-            stats = region_stats.get(self.current_heatmap)
-            if stats is None:
-                text = "Statistics unavailable"
-            else:
-                lines = [f"{self.current_heatmap} · {self._heatmap_region().title()}"]
-                if self.current_heatmap in CHANNEL_METRICS:
-                    for section in ("Before", "After", "Change"):
-                        average, sd = stats[section]
-                        lines.append(f"{section}:  Avg {average}  SD {sd}")
-                else:
-                    lines.extend(("Before: —", "After: —", f"Change: {stats['Change'][0]}  SD —"))
-                text = "\n".join(lines)
+            text = f"Avg {stats[0]:.2f}  SD {stats[1]:.2f}"
         self.heatmap_preview.statistics_label.setText(text)
         self.heatmap_preview.statistics_label.show()
 

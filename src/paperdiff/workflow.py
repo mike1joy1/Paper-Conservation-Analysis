@@ -781,6 +781,32 @@ def heatmap_report_statistics(before_images, after_images, options, masks, repor
     return results
 
 
+def heatmap_display_statistics(heatmaps, masks, check_cancelled=None):
+    """Return the average and SD of each heatmap over each region as {region: {(metric, absolute): (avg, sd)}}.
+
+    Channel heatmaps are also summarised as absolute values, matching the display option.
+    """
+    if masks is None:
+        regions = {"both": None}
+    else:
+        paper, ink = masks
+        regions = {"both": paper | ink, "paper": paper, "ink": ink}
+    results = {region: {} for region in regions}
+    for region, mask in regions.items():
+        for metric, values in heatmaps.items():
+            if check_cancelled is not None:
+                check_cancelled()
+            included = values if mask is None else values[mask]
+            included = included[np.isfinite(included)]
+            for absolute in ((False, True) if metric in CHANNEL_METRICS else (False,)):
+                if included.size == 0:
+                    results[region][(metric, absolute)] = None
+                    continue
+                data = np.abs(included) if absolute else included
+                results[region][(metric, absolute)] = (float(np.mean(data)), float(np.std(data)))
+    return results
+
+
 def _image_report_data(image, paper_mask, ink_mask):
     """Summarise the image dimensions and paper/ink mask coverage."""
     pixels = image.get_pixels("rgb")
