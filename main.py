@@ -1384,6 +1384,13 @@ class MainWindow(QMainWindow):
         """Build the workflow tabs and initialise application state."""
         super().__init__()
         self.setWindowTitle("Paper Conservation Analysis")
+        
+        # Set window icon with transparency support
+        icon_path = Path(__file__).resolve().parent / "paperca_icon.ico"
+        if icon_path.exists():
+            icon = QIcon(str(icon_path))
+            self.setWindowIcon(icon)
+        
         self.setMinimumSize(0, 0)
         self.resize(1200, 800)
 
@@ -5468,6 +5475,12 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    
+    # Set application icon (appears in taskbar and window)
+    icon_path = Path(__file__).resolve().parent / "paperca_icon.ico"
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
+    
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
