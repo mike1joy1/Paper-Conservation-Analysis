@@ -81,24 +81,43 @@ class analysis_options:
         self.int_ink_mask = None
 
     def to_dict(self):
-        """Return the reportable analysis settings as a dictionary."""
+        """Return the reportable analysis settings for the current mode as a dictionary."""
         details = {
+            "analysis_mode": self.analysis_mode.value,
             "show_analysis_options": self.show_analysis_options,
             "show_image_data": self.show_image_data,
-            "rgb_comparison": self.rgb_comparison,
-            "lab_comparison": self.lab_comparison,
-            "srgb_scale": self.srgb_scale,
-            "ceilab_l_scale": self.ceilab_l_scale,
-            "ceilab_ab_scale": self.ceilab_ab_scale,
+        }
+        if self.analysis_mode == AnalysisMode.NORMAL_MAPS:
+            details.update({
+                "roughness_enabled": self.roughness_enabled,
+                "roughness_window_size": self.roughness_window_size,
+                "macro_tilt_enabled": self.macro_tilt_enabled,
+                "macro_tilt_sigma": self.macro_tilt_sigma,
+                "curvature_enabled": self.curvature_enabled,
+                "angular_deviation_enabled": self.angular_deviation_enabled,
+                "angular_deviation_blur_sigma": self.angular_deviation_blur_sigma,
+            })
+        else:
+            details.update({
+                "rgb_comparison": self.rgb_comparison,
+                "lab_comparison": self.lab_comparison,
+                "srgb_scale": self.srgb_scale,
+                "ceilab_l_scale": self.ceilab_l_scale,
+                "ceilab_ab_scale": self.ceilab_ab_scale,
+            })
+        details.update({
             "use_masks": self.use_masks,
             "intersection_mask": self.intersection_mask,
             "images_aligned": self.images_aligned,
             "mean_comparison": self.mean_comparison,
             "per_pixel_comparison": self.per_pixel_comparison,
-            "heatmap_metrics": self.heatmap_metrics,
+        })
+        if self.analysis_mode != AnalysisMode.NORMAL_MAPS:
+            details["heatmap_metrics"] = self.heatmap_metrics
+        details.update({
             "heatmap_grid_size_x": self.heatmap_grid_size_x,
-            "heatmap_grid_size_y": self.heatmap_grid_size_y
-        }
+            "heatmap_grid_size_y": self.heatmap_grid_size_y,
+        })
         return details
 
     def __str__(self) -> str:

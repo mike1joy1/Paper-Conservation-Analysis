@@ -17,38 +17,79 @@ HEATMAP_PALETTES = {
     "Plasma": ("#0d0887", "#7e03a8", "#cc4778", "#f89540", "#f0f921"),
     "Cividis": ("#00224e", "#434e6c", "#7d7c78", "#bcae6c", "#fee838"),
     "Greyscale": ("#000000", "#ffffff"),
+    # Diverging palettes (white/grey at the centre) for signed changes centred on zero.
+    "Blue-Red (diverging)": (
+        "#053061", "#2166ac", "#4393c3", "#92c5de", "#d1e5f0", "#f7f7f7",
+        "#fddbc7", "#f4a582", "#d6604d", "#b2182b", "#67001f",
+    ),
+    "Coolwarm (diverging)": ("#3b4cc0", "#7092f3", "#aac7fd", "#dddddd", "#f7b89c", "#e7745b", "#b40426"),
 }
 
+# Normal map metrics, in report order. "label" is the heatmap name shown on the Heatmap tab;
+# "palette" names an entry of HEATMAP_PALETTES; "decimals" is used for values and scale editors.
 NORMAL_MAP_HEATMAP_METRICS = {
     "roughness": {
-        "label": "Δ V (Roughness)",
-        "colormap": "RdBu_r",
+        "label": "ΔV (Roughness)",
+        "name": "Roughness V",
+        "palette": "Blue-Red (diverging)",
         "signed": True,
-        "interpretation": "+ Roughened / - Smoothed"
+        "decimals": 5,
+        "bounds": (-1.0, 1.0),
+        "interpretation": "+ Roughened / - Smoothed",
+        "words": ("roughened", "smoothed"),
     },
     "macro_tilt": {
-        "label": "Δ α (Macro-Tilt)",
-        "colormap": "coolwarm",
+        "label": "Δα (Macro-tilt)",
+        "name": "Macro-tilt α (°)",
+        "palette": "Coolwarm (diverging)",
         "signed": True,
-        "interpretation": "- Flattened / + More Cockled"
+        "decimals": 2,
+        "bounds": (-90.0, 90.0),
+        "interpretation": "- Flattened / + More cockled",
+        "words": ("more cockled", "flattened"),
     },
     "mean_curvature": {
-        "label": "Δ |H| (Mean Curvature)",
-        "colormap": "coolwarm",
+        "label": "Δ|H| (Curvature)",
+        "name": "Mean curvature |H| (1/px)",
+        "palette": "Coolwarm (diverging)",
         "signed": True,
-        "interpretation": "- Relief Crushed / + Relief Increased"
+        "decimals": 4,
+        "bounds": (-1.0, 1.0),
+        "interpretation": "- Relief crushed / + Relief increased",
+        "words": ("relief increased", "relief crushed"),
     },
     "angular_deviation": {
-        "label": "θ (Angular Deviation)",
-        "colormap": "viridis",
+        "label": "θ (Angular deviation)",
+        "name": "Angular deviation θ (°)",
+        "palette": "Viridis",
         "signed": False,
-        "interpretation": "Angular Deviation (degrees)"
+        "decimals": 2,
+        "bounds": (0.0, 180.0),
+        "interpretation": "Angle between before and after normals (degrees)",
+        "words": None,
     },
 }
+NORMAL_HEATMAP_LABELS = {metadata["label"]: key for key, metadata in NORMAL_MAP_HEATMAP_METRICS.items()}
+
+
+def normal_heatmap_metadata(metric):
+    """Return the NORMAL_MAP_HEATMAP_METRICS entry for a heatmap label, or None for colour heatmaps."""
+    key = NORMAL_HEATMAP_LABELS.get(metric)
+    return None if key is None else NORMAL_MAP_HEATMAP_METRICS[key]
+
+
+def heatmap_decimals(metric):
+    """Decimal places used to show and edit a heatmap's values (colour heatmaps use 2)."""
+    metadata = normal_heatmap_metadata(metric)
+    return 2 if metadata is None else metadata["decimals"]
 
 
 def heatmap_value_bounds(metric, options, absolute=False):
-    """Return conservative bounds for changes between normalised sRGB images."""
+    """Return conservative bounds for changes between normalised sRGB images or normal maps."""
+    metadata = normal_heatmap_metadata(metric)
+    if metadata is not None:
+        low, high = metadata["bounds"]
+        return (0.0 if absolute else low), high
     if metric in CHANNEL_METRICS:
         if metric in ("R", "G", "B"):
             maximum = abs(options.srgb_scale)

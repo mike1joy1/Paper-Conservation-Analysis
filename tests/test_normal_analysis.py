@@ -145,10 +145,11 @@ class TestComputeMeanCurvature:
         # Create a Gaussian bump shape
         z = np.exp(-(x**2 + y**2) / 0.2)
         
-        # Approximate normals from the height field
-        # (not exact, but good enough for testing)
+        # Approximate normals from the height field (not exact, but good enough for testing).
+        # OpenGL convention: +Y points to the top of the image while rows increase downwards,
+        # so n_y = -dz/dy = +dz/drow.
         nx = -np.gradient(z, axis=1)
-        ny = -np.gradient(z, axis=0)
+        ny = np.gradient(z, axis=0)
         nz = np.ones_like(z)
         
         normals = np.stack([nx, ny, nz], axis=-1)
@@ -161,6 +162,7 @@ class TestComputeMeanCurvature:
         edge_curvature = np.abs(curvature[0, 0])
         
         assert center_curvature > 0.0
+        assert center_curvature > edge_curvature
 
 
 class TestComputeAngularDeviation:

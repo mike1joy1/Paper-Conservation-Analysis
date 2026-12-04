@@ -832,6 +832,20 @@ def _image_report_data(image, paper_mask, ink_mask):
     }
 
 
+def image_data_section(images, paper_mask, ink_mask, check_cancelled=None):
+    """Build the report's "Image Data" section, keyed by a title naming each image."""
+    section = {}
+    for key, image in images.items():
+        if check_cancelled is not None:
+            check_cancelled()
+        title = "Image" if len(images) == 1 else f"{'Before' if key[0] == 'b' else 'After'} image {key[1:]}"
+        file_name = os.path.basename(image.file_path) if getattr(image, "file_path", None) else ""
+        if file_name:
+            title = f"{title} ({file_name})"
+        section[title] = _image_report_data(image, paper_mask[key], ink_mask[key])
+    return section
+
+
 TABLE_VALUE_COLUMNS = (
     "R", "G", "B", "R SD", "G SD", "B SD",
     "L*", "a*", "b*", "L* SD", "a* SD", "b* SD",
@@ -1072,15 +1086,7 @@ def image_analysis(
     if op.show_image_data:
         if progress is not None:
             progress("Compiling image data")
-        results["Image Data"] = {}
-        for key, image in images.items():
-            if check_cancelled is not None:
-                check_cancelled()
-            title = "Image" if len(images) == 1 else f"{'Before' if key[0] == 'b' else 'After'} image {key[1:]}"
-            file_name = os.path.basename(image.file_path) if getattr(image, "file_path", None) else ""
-            if file_name:
-                title = f"{title} ({file_name})"
-            results["Image Data"][title] = _image_report_data(image, paper_mask[key], ink_mask[key])
+        results["Image Data"] = image_data_section(images, paper_mask, ink_mask, check_cancelled)
 
     for enabled, space, channels, distance_fn in (
         (op.rgb_comparison, "sRGB", ("R", "G", "B"), rgb_distance_dict),

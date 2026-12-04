@@ -93,9 +93,12 @@ from PySide6.QtWidgets import (
 from paperdiff.image_state import AnalysisMode, analysis_options, image_data_colour, mask_to_colour_image
 from paperdiff.heatmaps import (
     CHANNEL_METRICS, HEATMAP_METRICS, HEATMAP_PALETTES, NORMAL_MAP_HEATMAP_METRICS,
-    calculate_heatmaps, heatmap_value_bounds, render_display_heatmap,
+    calculate_heatmaps, heatmap_decimals, heatmap_value_bounds, normal_heatmap_metadata, render_display_heatmap,
 )
 from paperdiff.loading import load_image
+from paperdiff.normal_workflow import (
+    NORMAL_TABLE_COLUMNS, analyse_normal_maps, enabled_normal_metrics, normal_task_count,
+)
 from paperdiff.stats import verdict_for_region
 from paperdiff.workflow import (
     TABLE_COLUMNS, IMAGE_DATA_COLUMNS, analysis_table, image_data_table,
@@ -297,6 +300,16 @@ class AnalysisThread(QThread):
         self.error = None
         self.cancel_requested = Event()
         self.use_intersection = len(images) > 1 and self.options.use_masks and self.options.intersection_mask
+        self.normal_maps = self.options.analysis_mode == AnalysisMode.NORMAL_MAPS
+        self.table_columns = NORMAL_TABLE_COLUMNS if self.normal_maps else TABLE_COLUMNS
+        if self.normal_maps:
+            self.total_tasks = int(self.use_intersection) + normal_task_count(
+                self.before_images, self.after_images, self.options
+            )
+            # The heatmap statistics step runs only when the workflow produced heatmaps (see run).
+            self.total_tasks += int(self._normal_heatmaps_expected())
+            self.current_task = 0
+            return
         colour_tasks = 1 + (len(images) * (1 + int(self.options.use_masks)) if self.options.mean_comparison else 0)
         self.total_tasks = (
             2 + int(self.options.show_image_data) + int(self.use_intersection)
@@ -320,6 +333,38 @@ class AnalysisThread(QThread):
         if self.cancel_requested.is_set():
             raise AnalysisCancelled()
 
+    def _normal_heatmaps_expected(self):
+        """Whether the normal map workflow will produce heatmaps for these images and options."""
+        shapes = {image.get_pixels("rgb").shape for image in self.before_images + self.after_images}
+        return bool(
+            self.options.per_pixel_comparison and self.after_images and len(shapes) == 1
+            and enabled_normal_metrics(self.options)
+        )
+
+    def _heatmap_masks_for_result(self):
+        """Use the combined masks for heatmaps when masks are in use and at least one image has a mask."""
+        if self.options.use_masks and any(any(image.masks_exists.values()) for image in self.images.values()):
+            return (_as_bool_mask(self.options.int_paper_mask), _as_bool_mask(self.options.int_ink_mask))
+        return None
+
+    def _run_normal_maps(self):
+        """Run the Normal Maps mode analysis (report, table and surface heatmaps)."""
+        output = analyse_normal_maps(
+            self.before_images, self.after_images, self.options,
+            progress=self._start_task, check_cancelled=self._check_cancelled,
+        )
+        self.result = output["report"]
+        self.table_rows = output["table"]
+        self.image_rows = image_data_table(self.before_images, self.after_images, self.options)
+        if output["heatmaps"]:
+            self.heatmaps = output["heatmaps"]
+            self.heatmap_channels = output["channels"]
+            self.heatmap_masks = self._heatmap_masks_for_result()
+            self._start_task("Summarising heatmap statistics")
+            self.heatmap_statistics = heatmap_display_statistics(
+                self.heatmaps, self.heatmap_masks, check_cancelled=self._check_cancelled,
+            )
+
     def run(self):
         """Compute optional combined masks and run the analysis."""
         try:
@@ -329,6 +374,10 @@ class AnalysisThread(QThread):
                 self.options.int_paper_mask, self.options.int_ink_mask = _intersection_masks(
                     self.images, check_cancelled=self._check_cancelled
                 )
+            if self.normal_maps:
+                self._run_normal_maps()
+                self._check_cancelled()
+                return
             self.result = image_analysis(
                 self.before_images, self.after_images, self.options,
                 progress=self._start_task, check_cancelled=self._check_cancelled
@@ -343,13 +392,7 @@ class AnalysisThread(QThread):
                     progress=self._start_task, check_cancelled=self._check_cancelled,
                     channel_values=self.heatmap_channels,
                 )
-                if self.options.use_masks and any(
-                    any(image.masks_exists.values()) for image in self.images.values()
-                ):
-                    self.heatmap_masks = (
-                        _as_bool_mask(self.options.int_paper_mask),
-                        _as_bool_mask(self.options.int_ink_mask),
-                    )
+                self.heatmap_masks = self._heatmap_masks_for_result()
                 self._start_task("Summarising heatmap statistics")
                 self.heatmap_statistics = heatmap_display_statistics(
                     self.heatmaps, self.heatmap_masks, check_cancelled=self._check_cancelled,
@@ -1471,6 +1514,11 @@ class MainWindow(QMainWindow):
         self._analysis_snapshot = None
         self._mask_revision = 0
         self._analysis_mask_revision = 0
+        # Bumped when an analysis input that is not an option changes (e.g. a loaded image's Invert Y).
+        self._input_revision = 0
+        self._analysis_input_revision = 0
+        self._analysis_started_input_revision = 0
+        self._analysis_table_columns = TABLE_COLUMNS
         self.heatmaps = {}
         self.heatmap_channels = {}
         self.heatmap_masks = None
@@ -1652,8 +1700,6 @@ class MainWindow(QMainWindow):
 
     def _disabled_control_reason(self, widget):
         """Describe the current prerequisite for a disabled control."""
-        if hasattr(self, 'normal_map_radio') and widget is self.normal_map_radio:
-            return "normal map analysis is not yet available"
         if hasattr(self, 'auto_align_button') and widget is self.auto_align_button:
             return "automatic alignment is not yet available"
         if hasattr(self, "export_csv_button") and widget is self.export_csv_button:
@@ -1697,6 +1743,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'heatmap_group_checkboxes') and widget in self.heatmap_group_checkboxes.values():
             return "enable Per-pixel comparison first"
         
+        if (self.analysis_mode == AnalysisMode.NORMAL_MAPS and self.mask_tab.isAncestorOf(widget)
+                and self.use_mask_checkbox.isChecked() and widget not in self._mask_file_widgets()):
+            return "mask generation is unavailable for normal maps; import masks instead"
+
         if (self.mask_tab.isAncestorOf(widget) or (hasattr(self, 'use_masks_checkbox') and widget is self.use_masks_checkbox)) and hasattr(self, 'use_mask_checkbox') and not self.use_mask_checkbox.isChecked():
             return "enable Use mask on the Mask tab first"
         
@@ -1734,6 +1784,7 @@ class MainWindow(QMainWindow):
         keys = self._active_image_keys()
         stale = self._analysis_snapshot is not None and (
             self._analysis_snapshot != self.analysis_options.to_dict()
+            or self._analysis_input_revision != self._input_revision
             or (self._analysis_snapshot["use_masks"]
                 and self._analysis_mask_revision != self._mask_revision)
         )
@@ -2040,10 +2091,13 @@ class MainWindow(QMainWindow):
     def _apply_image_mode_ui(self):
         """Update the analysis text and options after the set of loaded images has changed."""
         comparison = bool(self._after_ids())
+        mean_single_text = (
+            "Mean surface statistics" if self.analysis_mode == AnalysisMode.NORMAL_MAPS else "Mean colour statistics"
+        )
         for widget, single_text, comparison_text in (
             (self.rgb_comparison_checkbox, "sRGB analysis", "sRGB comparison"),
             (self.lab_comparison_checkbox, "CEILAB analysis", "CEILAB comparison"),
-            (self.mean_comparison_checkbox, "Mean colour statistics", "Mean comparison"),
+            (self.mean_comparison_checkbox, mean_single_text, "Mean comparison"),
         ):
             widget.setText(comparison_text if comparison else single_text)
         self._update_alignment_mode_availability()
@@ -2237,6 +2291,7 @@ class MainWindow(QMainWindow):
                 if image_data is None or data is None or not (data["is_before"] or data["is_after"]):
                     continue
                 image_path = Path(image_data.file_path)
+                image_data.invert_y = bool(data.get("invert_y", False))
                 self.images[image_id] = image_data
                 self._add_mask_card(
                     image_id,
@@ -2459,7 +2514,7 @@ class MainWindow(QMainWindow):
         self.normal_maps_radio = QRadioButton("Normal Maps")
         self.normal_maps_radio.setToolTip("Compare surface topography (roughness, tilt, curvature)")
         self.normal_maps_radio.toggled.connect(self._on_analysis_mode_changed)
-        self.normal_maps_radio.setEnabled(False) # Comment out to enable normal mode (not working yet, see 'To Do.md')
+        # self.normal_maps_radio.setEnabled(False) # uncomment to disable normal mode (not working yet, see 'To Do.md')
         self.analysis_mode_buttons[AnalysisMode.NORMAL_MAPS] = self.normal_maps_radio
         mode_layout.addWidget(self.normal_maps_radio)
         
@@ -2534,7 +2589,6 @@ class MainWindow(QMainWindow):
         self._refresh_tab_statuses()
         self._refresh_mask_generation_ui()
         self._refresh_analysis_options_ui()
-        self._refresh_heatmap_selector_ui()
         self._refresh_image_card_ui()
     
     def _on_upload_images_clicked(self):
@@ -2612,6 +2666,7 @@ class MainWindow(QMainWindow):
             "pixmap": pixmap,
             "is_before": False,
             "is_after": False,
+            "invert_y": False,
         }
 
         # Create and add card
@@ -2628,7 +2683,8 @@ class MainWindow(QMainWindow):
         card.move_requested.connect(self._on_card_move_requested)
         card.after_toggled.connect(self._on_image_after_toggled)
         card.invert_y_checkbox.toggled.connect(lambda checked: self._on_invert_y_toggled(image_id, checked))
-        
+        card.set_normal_maps_mode(self.analysis_mode == AnalysisMode.NORMAL_MAPS)
+
         self.load_image_cards[image_id] = card
         self.image_cards_area.add_card(card)
     
@@ -2664,9 +2720,13 @@ class MainWindow(QMainWindow):
             self._update_load_tab_state()
     
     def _on_invert_y_toggled(self, image_id: str, checked: bool):
-        """Update the invert_y flag for a loaded image."""
+        """Remember an image's Invert Y (DirectX) setting; a loaded image's analysis becomes out of date."""
+        if image_id in self.loaded_images:
+            self.loaded_images[image_id]["invert_y"] = checked
         if image_id in self.images:
             self.images[image_id].invert_y = checked
+            self._input_revision += 1
+            self._refresh_tab_statuses()
     
     def _remove_unselected_images(self):
         """Remove every image card that is marked as neither before nor after."""
@@ -2999,7 +3059,9 @@ class MainWindow(QMainWindow):
     def _set_mask_mode(self, mode: str):
         """Select a mask-generation mode and update its controls."""
         self.mask_mode = mode
-        use_mask_enabled = self.use_mask_checkbox.isChecked() if hasattr(self, "use_mask_checkbox") else True
+        mask_section_enabled = self.use_mask_checkbox.isChecked() if hasattr(self, "use_mask_checkbox") else True
+        # Generation controls stay disabled in Normal Maps mode (masks can only be imported).
+        use_mask_enabled = mask_section_enabled and self.analysis_mode != AnalysisMode.NORMAL_MAPS
         reference_mode_enabled = use_mask_enabled and mode == "reference_colour"
         luminance_mode_enabled = use_mask_enabled and mode == "luminance"
 
@@ -3030,7 +3092,7 @@ class MainWindow(QMainWindow):
                 button.setEnabled(use_mask_enabled)
         if hasattr(self, "mask_remove_buttons"):
             for button in self.mask_remove_buttons.values():
-                button.setEnabled(use_mask_enabled)
+                button.setEnabled(mask_section_enabled)
         if hasattr(self, "luminance_radio"):
             self.luminance_radio.setEnabled(use_mask_enabled)
         if hasattr(self, "colour_radio"):
@@ -3320,6 +3382,13 @@ class MainWindow(QMainWindow):
         for key in self._active_image_keys():
             self._export_mask_for_key(key)
 
+    def _mask_file_widgets(self):
+        """Return the mask import, export and removal controls (available in both analysis modes)."""
+        widgets = [getattr(self, "auto_import_masks_button", None), getattr(self, "export_all_masks_button", None)]
+        for name in ("mask_import_buttons", "mask_export_buttons", "mask_export_path_buttons", "mask_remove_buttons"):
+            widgets.extend(getattr(self, name, {}).values())
+        return [widget for widget in widgets if widget is not None]
+
     def _update_mask_file_controls(self):
         """Enable mask import and export controls when masking is enabled."""
         if not hasattr(self, "mask_export_buttons"):
@@ -3342,7 +3411,11 @@ class MainWindow(QMainWindow):
             button.setText("Generate mask")
 
     def _set_mask_controls_enabled(self, enabled: bool):
-        """Enable or disable the whole mask section without overriding the active mode rules."""
+        """Enable or disable the whole mask section without overriding the active mode rules.
+
+        Normal maps cannot be thresholded into paper and ink, so in Normal Maps mode only mask
+        import, export and removal follow the Use mask setting; generation stays disabled.
+        """
         if hasattr(self, "use_mask_checkbox"):
             self.use_mask_checkbox.setChecked(enabled)
 
@@ -3350,6 +3423,9 @@ class MainWindow(QMainWindow):
             self.analysis_options.use_masks = False
         if hasattr(self, "use_masks_checkbox"):
             self._refresh_analysis_options_state()
+
+        mask_section_enabled = enabled
+        enabled = enabled and self.analysis_mode != AnalysisMode.NORMAL_MAPS
 
         if hasattr(self, "mask_mode_group"):
             for button in self.mask_mode_group.buttons():
@@ -3394,13 +3470,13 @@ class MainWindow(QMainWindow):
                 button.setEnabled(enabled)
         if hasattr(self, "mask_remove_buttons"):
             for button in self.mask_remove_buttons.values():
-                button.setEnabled(enabled)
+                button.setEnabled(mask_section_enabled)
         if hasattr(self, "mask_preview_labels"):
             for label in self.mask_preview_labels.values():
-                label.setEnabled(enabled)
+                label.setEnabled(mask_section_enabled)
         if hasattr(self, "mask_original_labels"):
             for label in self.mask_original_labels.values():
-                label.setEnabled(enabled)
+                label.setEnabled(mask_section_enabled)
 
         self._update_mask_file_controls()
         if hasattr(self, "alignment_preview"):
@@ -3569,19 +3645,7 @@ class MainWindow(QMainWindow):
         self.mask_threshold_slider.setFixedHeight(18)
         self.mask_threshold_label = QLabel("Luminance threshold: 80")
         self.mask_threshold_slider.setEnabled(True)
-        
-        def update_threshold_label(value):
-            """Update threshold label, with mode-aware messaging."""
-            if self.analysis_mode == AnalysisMode.NORMAL_MAPS:
-                self.mask_threshold_label.setText(
-                    "Masks disabled in Normal Maps mode."
-                )
-                self.mask_threshold_label.setStyleSheet("color: #808080; font-style: italic;")
-            else:
-                self.mask_threshold_label.setText(f"Luminance threshold: {value}")
-                self.mask_threshold_label.setStyleSheet("")
-        
-        self.mask_threshold_slider.valueChanged.connect(update_threshold_label)
+        self.mask_threshold_slider.valueChanged.connect(self._update_threshold_label)
         settings_layout.addWidget(self.mask_threshold_label)
         settings_layout.addLayout(self._slider_with_editor(self.mask_threshold_slider, 80))
 
@@ -3689,6 +3753,7 @@ class MainWindow(QMainWindow):
         heading = QLabel(text)
         heading.setStyleSheet("font-weight: bold; margin-top: 8px;")
         layout.addWidget(heading)
+        return heading
 
     def _make_reset_button(self, default_text):
         """Create the flat ↺ glyph used to reset a value to its default."""
@@ -3878,69 +3943,37 @@ class MainWindow(QMainWindow):
         self._refresh_disabled_tooltips()
 
     def _refresh_mask_generation_ui(self):
-        """Update Tab 2 (mask generation) UI state based on analysis mode."""
-        is_normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
-        
+        """Update Tab 2 (mask generation) for the analysis mode: Normal Maps mode allows mask import only."""
         if not hasattr(self, "use_mask_checkbox"):
             return
-        
-        # In Normal Maps mode, disable the "Use mask" checkbox but keep it visible
-        # Keep mask import enabled
-        self.use_mask_checkbox.setEnabled(not is_normal_maps)
-        
-        # Disable all mask generation controls in Normal Maps mode
-        controls_to_disable = [
-            "luminance_radio", "colour_radio",
-            "mask_threshold_slider", "reference_weight_slider", "mask_border_slider",
-        ]
-        
-        for control_name in controls_to_disable:
-            if hasattr(self, control_name):
-                getattr(self, control_name).setEnabled(not is_normal_maps)
-        
-        # Show informative message when disabled
-        if is_normal_maps:
-            if hasattr(self, "mask_threshold_label"):
-                self.mask_threshold_label.setText(
-                    "Masks disabled in Normal Maps mode."
-                )
-                self.mask_threshold_label.setStyleSheet("color: #808080; font-style: italic;")
+        self._set_mask_controls_enabled(self.use_mask_checkbox.isChecked())
+        self._update_threshold_label(self.mask_threshold_slider.value())
+
+    def _update_threshold_label(self, value):
+        """Show the luminance threshold, or explain that generation is unavailable for normal maps."""
+        if self.analysis_mode == AnalysisMode.NORMAL_MAPS:
+            self.mask_threshold_label.setText("Mask generation is unavailable for normal maps; import masks instead.")
+            self.mask_threshold_label.setWordWrap(True)
+            self.mask_threshold_label.setStyleSheet("color: #808080; font-style: italic;")
+        else:
+            self.mask_threshold_label.setText(f"Luminance threshold: {value}")
+            self.mask_threshold_label.setStyleSheet("")
 
     def _refresh_analysis_options_ui(self):
         """Update Tab 4 (analysis options) UI to show metrics for Normal Maps mode or color spaces for COLOR_IMAGES."""
         is_normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
-        
+
         if not hasattr(self, "mean_options_container"):
             return
-        
-        # Hide color space controls in Normal Maps mode, show normal map metrics
-        if hasattr(self, "rgb_comparison_checkbox"):
-            self.rgb_comparison_checkbox.setVisible(not is_normal_maps)
-        if hasattr(self, "lab_comparison_checkbox"):
-            self.lab_comparison_checkbox.setVisible(not is_normal_maps)
-        if hasattr(self, "srgb_scale_label"):
-            self.srgb_scale_label.setVisible(not is_normal_maps)
-        if hasattr(self, "srgb_scale_slider"):
-            self.srgb_scale_slider.setVisible(not is_normal_maps)
-        if hasattr(self, "srgb_scale_input"):
-            self.srgb_scale_input.setVisible(not is_normal_maps)
-        
-        # Hide CEILAB controls in Normal Maps mode
-        for attr, (label, title, slider, line_edit) in getattr(self, "ceilab_scale_controls", {}).items():
-            label.setVisible(not is_normal_maps)
-            slider.setVisible(not is_normal_maps)
-            line_edit.setVisible(not is_normal_maps)
-        
-        # Show normal map metrics container in Normal Maps mode
-        if hasattr(self, "normal_map_metrics_container"):
-            self.normal_map_metrics_container.setVisible(is_normal_maps)
 
-    def _refresh_heatmap_selector_ui(self):
-        """Update Tab 5 (heatmaps) UI to show metric dropdown for Normal Maps mode."""
-        is_normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
-        
-        if hasattr(self, "heatmap_metric_selector"):
-            self.heatmap_metric_selector.setVisible(is_normal_maps)
+        # Below its checkbox the mean group holds only colour space and scale settings.
+        self.mean_options_container.setVisible(not is_normal_maps)
+
+        # Normal map metrics replace the colour choices, including the colour heatmap list
+        self.normal_metrics_group.setVisible(is_normal_maps)
+        self.colour_heatmap_container.setVisible(not is_normal_maps)
+        self.normal_heatmap_note.setVisible(is_normal_maps)
+        self._apply_image_mode_ui()
 
     def _refresh_image_card_ui(self):
         """Update image cards for Normal Maps mode (resize and show/hide Invert Y checkbox)."""
@@ -4031,7 +4064,7 @@ class MainWindow(QMainWindow):
         options_layout.addWidget(mean_group)
 
         self.mean_comparison_checkbox = QCheckBox("Mean comparison")
-        self.mean_comparison_checkbox.setToolTip("Compare average colours and report their differences.")
+        self.mean_comparison_checkbox.setToolTip("Compare whole-image averages and report their differences.")
         self.mean_comparison_checkbox.setChecked(self.analysis_options.mean_comparison)
         self.mean_comparison_checkbox.toggled.connect(
             lambda checked: self.analysis_options.sync_from_ui(mean_comparison=checked)
@@ -4159,12 +4192,15 @@ class MainWindow(QMainWindow):
             mean_layout.addLayout(row)
             self.ceilab_scale_controls[attr] = (label, title, slider, line_edit)
 
-        self._add_options_heading(mean_layout, "Normal map metrics")
+        # Normal map metrics have their own group: they drive both the mean report and the heatmaps.
+        self.normal_metrics_group, normal_metrics_group_layout = self._make_settings_group("Normal map metrics")
+        options_layout.insertWidget(options_layout.indexOf(mean_group), self.normal_metrics_group)
         self.normal_map_metrics_container = QWidget()
         normal_map_metrics_layout = QVBoxLayout(self.normal_map_metrics_container)
         normal_map_metrics_layout.setContentsMargins(0, 0, 0, 0)
         normal_map_metrics_layout.setSpacing(6)
-        
+        normal_metrics_group_layout.addWidget(self.normal_map_metrics_container)
+
         # Roughness metric
         self.roughness_enabled_checkbox = QCheckBox("Roughness (ΔV)")
         self.roughness_enabled_checkbox.setToolTip("Measure surface smoothness via spherical variance")
@@ -4181,9 +4217,16 @@ class MainWindow(QMainWindow):
         self.roughness_window_spinbox.setRange(3, 51)
         self.roughness_window_spinbox.setSingleStep(2)
         self.roughness_window_spinbox.setValue(self.analysis_options.roughness_window_size)
-        self.roughness_window_spinbox.valueChanged.connect(
-            lambda value: self.analysis_options.sync_from_ui(roughness_window_size=value)
-        )
+
+        def update_roughness_window(value):
+            if value % 2 == 0:
+                # Keep the window odd so it is centred on each pixel; a typed even value moves up by one.
+                self.roughness_window_spinbox.setValue(min(value + 1, self.roughness_window_spinbox.maximum()))
+                return
+            self.analysis_options.sync_from_ui(roughness_window_size=value)
+            self._refresh_tab_statuses()
+
+        self.roughness_window_spinbox.valueChanged.connect(update_roughness_window)
         roughness_window_row.addWidget(self.roughness_window_spinbox)
         roughness_window_row.addStretch()
         normal_map_metrics_layout.addLayout(roughness_window_row)
@@ -4249,8 +4292,7 @@ class MainWindow(QMainWindow):
         angular_deviation_sigma_row.addWidget(self.angular_deviation_sigma_slider)
         normal_map_metrics_layout.addLayout(angular_deviation_sigma_row)
         
-        self.normal_map_metrics_container.setVisible(False)
-        mean_layout.addWidget(self.normal_map_metrics_container)
+        self.normal_metrics_group.setVisible(False)
 
         heatmap_group, heatmap_layout = self._make_settings_group("Per-pixel (heatmap)")
         options_layout.addWidget(heatmap_group)
@@ -4267,6 +4309,21 @@ class MainWindow(QMainWindow):
         )
         heatmap_layout.addWidget(self.per_pixel_comparison_checkbox)
 
+        self.normal_heatmap_note = QLabel(
+            "A change heatmap is made for each selected normal map metric "
+            "(θ is itself the per-pixel angle between before and after)."
+        )
+        self.normal_heatmap_note.setWordWrap(True)
+        self.normal_heatmap_note.setStyleSheet("color: #808080;")
+        self.normal_heatmap_note.setVisible(False)
+        heatmap_layout.addWidget(self.normal_heatmap_note)
+
+        # The colour heatmap choices sit in one container so Normal Maps mode can hide them together.
+        self.colour_heatmap_container = QWidget()
+        colour_heatmap_layout = QVBoxLayout(self.colour_heatmap_container)
+        colour_heatmap_layout.setContentsMargins(0, 0, 0, 0)
+        colour_heatmap_layout.setSpacing(6)
+        heatmap_layout.addWidget(self.colour_heatmap_container)
         self.heatmap_metric_checkboxes = {}
         self.heatmap_group_checkboxes = {}
         self.heatmap_metric_groups = {
@@ -4274,19 +4331,19 @@ class MainWindow(QMainWindow):
             "Channel change": tuple(metric for metric in HEATMAP_METRICS if metric in CHANNEL_METRICS),
         }
         for group, metrics in self.heatmap_metric_groups.items():
-            self._add_options_heading(heatmap_layout, group)
+            self._add_options_heading(colour_heatmap_layout, group)
             all_checkbox = QCheckBox("All")
             all_checkbox.setTristate(True)
             all_checkbox.setToolTip(f"Select or clear all {group.lower()} heatmaps.")
             all_checkbox.clicked.connect(lambda _checked, name=group: self._toggle_heatmap_group(name))
-            heatmap_layout.addWidget(all_checkbox)
+            colour_heatmap_layout.addWidget(all_checkbox)
             self.heatmap_group_checkboxes[group] = all_checkbox
             for metric in metrics:
                 checkbox = QCheckBox(metric)
                 checkbox.setToolTip(f"Calculate the {metric} per-pixel heatmap.")
                 checkbox.setChecked(metric in self.analysis_options.heatmap_metrics)
                 checkbox.toggled.connect(self._update_heatmap_metrics)
-                heatmap_layout.addWidget(checkbox)
+                colour_heatmap_layout.addWidget(checkbox)
                 self.heatmap_metric_checkboxes[metric] = checkbox
         self._update_heatmap_metrics()
 
@@ -4364,11 +4421,13 @@ class MainWindow(QMainWindow):
         layout.addWidget(uncertainty_checkbox)
         options_checkbox = QCheckBox("Include analysis options")
         layout.addWidget(options_checkbox)
-        image_data_checkbox = QCheckBox("Include image data (one row per file, above the colour data)")
+        table_columns = self._analysis_table_columns
+        data_name = "Surface data" if table_columns is NORMAL_TABLE_COLUMNS else "Colour data"
+        image_data_checkbox = QCheckBox(f"Include image data (one row per file, above the {data_name.lower()})")
         layout.addWidget(image_data_checkbox)
-        layout.addWidget(QLabel("Colour data columns:"))
+        layout.addWidget(QLabel(f"{data_name} columns:"))
         column_list = QListWidget()
-        value_columns = [column for column in TABLE_COLUMNS if not column.endswith("+-")]
+        value_columns = [column for column in table_columns if not column.endswith("+-")]
         for column in value_columns:
             item = QListWidgetItem(column)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -4459,7 +4518,7 @@ class MainWindow(QMainWindow):
 
         path = selection["path"]
         columns = [
-            column for column in TABLE_COLUMNS
+            column for column in table_columns
             if (column[:-2] if column.endswith("+-") else column) in selection["columns"]
             and (selection["include_uncertainty"] or not column.endswith("+-"))
         ]
@@ -4485,7 +4544,7 @@ class MainWindow(QMainWindow):
                         writer.writerow([_csv_cell(row.get(column, "")) for column in IMAGE_DATA_COLUMNS])
                     writer.writerow([])
                 if extras:
-                    writer.writerow(["Colour data"])
+                    writer.writerow([data_name])
                 writer.writerow(columns)
                 for row in self._analysis_table:
                     writer.writerow([_csv_cell(row.get(column, "")) for column in columns])
@@ -4525,7 +4584,7 @@ class MainWindow(QMainWindow):
         point_list = checkable_list("Points to export:", [
             f"Point {index} (x {p['x']}, y {p['y']}, radius {p['r']})" for index, p in enumerate(points, start=1)
         ])
-        metrics = [metric for metric in HEATMAP_METRICS if metric in self.heatmaps]
+        metrics = list(self.heatmaps)
         heatmap_list = checkable_list("Heatmaps to draw values from:", metrics)
         sd_checkbox = QCheckBox("Include SD")
         sd_checkbox.setChecked(True)
@@ -4542,7 +4601,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(mask_row)
         if self.heatmap_masks is None:
             layout.addWidget(QLabel("No masks were used, so all pixels are included."))
-        before_after_checkbox = QCheckBox("Include before and after data for channel changes")
+        before_after_checkbox = QCheckBox("Include before and after data for channel and surface changes")
         before_after_checkbox.setChecked(True)
         all_columns_checkbox = QCheckBox("Export all columns (blank where there is no data)")
         for checkbox in (sd_checkbox, before_after_checkbox, all_columns_checkbox):
@@ -4626,13 +4685,13 @@ class MainWindow(QMainWindow):
         def cells(point, metric, mask):
             """Return [(column suffix, value)] pairs for one point and heatmap, using None for missing data."""
             values = self.heatmaps[metric]
-            if metric not in CHANNEL_METRICS:
+            channel = self.heatmap_channels.get(metric)
+            if metric not in CHANNEL_METRICS and channel is None:
                 parts = [("", self._heatmap_point_value(point, values, mask))]
             else:
-                if absolute:
+                if absolute and metric in CHANNEL_METRICS:
                     values = np.abs(values)
                 parts = []
-                channel = self.heatmap_channels.get(metric)
                 if include_before_after:
                     for position, name in enumerate(("before", "after")):
                         parts.append((f" ({name})", self._heatmap_point_value(point, channel[position], mask)
@@ -4909,17 +4968,7 @@ class MainWindow(QMainWindow):
             settings_layout.addWidget(radio)
             self.heatmap_region_buttons[name.lower()] = radio
         self.heatmap_region_buttons["both"].setChecked(True)
-        
-        self._add_options_heading(settings_layout, "Metric (Normal Maps only)")
-        self.heatmap_metric_selector = QComboBox()
-        self.heatmap_metric_selector.setToolTip("Select which normal map metric to display")
-        self._selected_heatmap_metric = "roughness"
-        for key, metadata in NORMAL_MAP_HEATMAP_METRICS.items():
-            self.heatmap_metric_selector.addItem(metadata["label"], key)
-        self.heatmap_metric_selector.currentIndexChanged.connect(self._on_heatmap_metric_changed)
-        self.heatmap_metric_selector.setVisible(False)
-        settings_layout.addWidget(self.heatmap_metric_selector)
-        
+
         settings_scroll, settings_column = self._make_settings_scroll()
         settings_column.addWidget(settings)
         points_group, points_layout = self._make_settings_group("Points")
@@ -4973,6 +5022,7 @@ class MainWindow(QMainWindow):
         self._heatmap_scale_defaults = dict(self._heatmap_scale_values)
         self._heatmap_image_range = None
         self._heatmap_saved_scales = {}
+        self._heatmap_default_magnitudes = {}
         self._heatmap_image_ranges = {}
         self._heatmap_pending_endpoints = {}
         self._heatmap_closest_indices = {}
@@ -5091,8 +5141,11 @@ class MainWindow(QMainWindow):
         while self.heatmap_button_row.count():
             self.heatmap_button_row.takeAt(0)
         self.heatmap_buttons = {}
+        self._heatmap_default_magnitudes = {}
+        surface = [m for m in heatmaps if normal_heatmap_metadata(m) is not None]
         groups = (
-            ("Colour space:", [m for m in heatmaps if m not in CHANNEL_METRICS]),
+            ("Surface:", surface),
+            ("Colour space:", [m for m in heatmaps if m not in CHANNEL_METRICS and m not in surface]),
             ("Channel:", [m for m in heatmaps if m in CHANNEL_METRICS]),
         )
         first_group = True
@@ -5115,7 +5168,11 @@ class MainWindow(QMainWindow):
             for metric in metrics:
                 button = QPushButton(metric)
                 button.setCheckable(True)
-                button.setToolTip(f"Show the {metric} heatmap.")
+                metadata = normal_heatmap_metadata(metric)
+                tip = f"Show the {metric} heatmap."
+                if metadata is not None:
+                    tip += f" {metadata['interpretation']}."
+                button.setToolTip(tip)
                 button.clicked.connect(lambda checked=False, value=metric: self._heatmap_button_clicked(value))
                 self.heatmap_button_row.addWidget(button)
                 self.heatmap_buttons[metric] = button
@@ -5150,6 +5207,12 @@ class MainWindow(QMainWindow):
         for name, button in self.heatmap_buttons.items():
             button.setChecked(name == metric)
         self.heatmap_absolute_checkbox.setEnabled(metric in CHANNEL_METRICS)
+        metadata = normal_heatmap_metadata(metric)
+        if metadata is not None and self.heatmap_palette.currentText() != metadata["palette"]:
+            # Surface metrics use their recommended colour map: diverging for signed changes, sequential for θ.
+            blocked = self.heatmap_palette.blockSignals(True)
+            self.heatmap_palette.setCurrentText(metadata["palette"])
+            self.heatmap_palette.blockSignals(blocked)
         self._reset_heatmap_scale()
 
     def _heatmap_values_and_mask(self):
@@ -5194,9 +5257,10 @@ class MainWindow(QMainWindow):
         metric, absolute = scale_key
         minimum, maximum = heatmap_value_bounds(metric, self._heatmap_options, absolute)
         data_low, data_high = data_range if data_range is not None else (0.0, 0.0)
+        factor = 10 ** heatmap_decimals(metric)
         return (
-            math.floor(min(minimum, data_low) * 100) / 100,
-            math.ceil(max(maximum, data_high) * 100) / 100,
+            math.floor(min(minimum, data_low) * factor) / factor,
+            math.ceil(max(maximum, data_high) * factor) / factor,
         )
 
     def _reset_heatmap_scale(self):
@@ -5209,8 +5273,9 @@ class MainWindow(QMainWindow):
             data_range = self._heatmap_image_ranges.get(range_key)
         else:
             data_range = self._heatmap_data_range(scale_key, region)
+        decimals = heatmap_decimals(self.current_heatmap)
         self._heatmap_image_range = (
-            tuple(round(value, 2) for value in data_range) if data_range is not None else None
+            tuple(round(value, decimals) for value in data_range) if data_range is not None else None
         )
         for button in self._heatmap_image_buttons:
             button.setEnabled(data_range is not None or range_key not in self._heatmap_image_ranges)
@@ -5227,6 +5292,20 @@ class MainWindow(QMainWindow):
         self._display_heatmap()
 
     def _heatmap_default_values(self, metric, absolute):
+        metadata = normal_heatmap_metadata(metric)
+        if metadata is not None:
+            # Surface changes vary with resolution and paper, so the default scale follows the data:
+            # the 99th percentile of the magnitude, symmetric about zero for signed changes.
+            decimals = metadata["decimals"]
+            if metric not in self._heatmap_default_magnitudes:
+                values = np.abs(self.heatmaps[metric]) if metric in self.heatmaps else np.zeros(1)
+                values = values[np.isfinite(values)]
+                magnitude = float(np.percentile(values, 99)) if values.size else 0.0
+                step = 10.0 ** -decimals
+                self._heatmap_default_magnitudes[metric] = max(math.ceil(magnitude / step) * step, step)
+            high = self._heatmap_default_magnitudes[metric]
+            low = -high if metadata["signed"] and not absolute else 0.0
+            return {"low": round(low, decimals), "high": round(high, decimals)}
         if metric in CHANNEL_METRICS:
             if metric in ("R", "G", "B"):
                 high = abs(self._heatmap_options.srgb_scale) * 0.1
@@ -5246,14 +5325,15 @@ class MainWindow(QMainWindow):
 
     def _set_heatmap_scale_value(self, key, value, display=True):
         minimum, maximum = self._heatmap_bounds
-        value = round(max(minimum, min(maximum, value)), 2)
+        decimals = heatmap_decimals(self.current_heatmap)
+        value = round(max(minimum, min(maximum, value)), decimals)
         self._heatmap_scale_values[key] = value
         slider, editor, reset = self._heatmap_scale_controls[key]
         position = round((value - minimum) / (maximum - minimum) * slider.maximum()) if maximum > minimum else 0
         blocked = slider.blockSignals(True)
         slider.setValue(position)
         slider.blockSignals(blocked)
-        editor.setText(f"{value:.2f}")
+        editor.setText(f"{value:.{decimals}f}")
         reset.setEnabled(value != self._heatmap_scale_defaults[key])
         if display:
             if self.current_heatmap in self.heatmaps:
@@ -5274,12 +5354,13 @@ class MainWindow(QMainWindow):
     def _heatmap_slider_moved(self, key, position):
         minimum, maximum = self._heatmap_bounds
         slider, editor, _ = self._heatmap_scale_controls[key]
-        editor.setText(f"{minimum + (maximum - minimum) * position / slider.maximum():.2f}")
+        decimals = heatmap_decimals(self.current_heatmap)
+        editor.setText(f"{minimum + (maximum - minimum) * position / slider.maximum():.{decimals}f}")
 
     def _heatmap_slider_released(self, key):
         slider, editor, _ = self._heatmap_scale_controls[key]
         if slider.sliderPosition() == slider.value():
-            editor.setText(f"{self._heatmap_scale_values[key]:.2f}")
+            editor.setText(f"{self._heatmap_scale_values[key]:.{heatmap_decimals(self.current_heatmap)}f}")
             self._show_pending_heatmap_endpoints()
 
     def _set_heatmap_image_value(self, key):
@@ -5380,7 +5461,7 @@ class MainWindow(QMainWindow):
                     if data_range is None:
                         unavailable.append(f"{scale_key[0]} ({region})")
                         continue
-                    saved[key] = round(data_range[index], 2)
+                    saved[key] = round(data_range[index], heatmap_decimals(scale_key[0]))
                 else:
                     saved[key] = bounds[index]
         self._heatmap_pending_endpoints.clear()
@@ -5398,11 +5479,6 @@ class MainWindow(QMainWindow):
                 self, "Image range unavailable",
                 "The selected regions contain no pixels for: " + ", ".join(sorted(set(unavailable))),
             )
-
-    def _on_heatmap_metric_changed(self, index):
-        """Handle selection of a different normal map metric for display."""
-        self._selected_heatmap_metric = self.heatmap_metric_selector.currentData()
-        self._display_heatmap()
 
     def _display_heatmap(self):
         if self._heatmap_display_locked:
@@ -5441,7 +5517,8 @@ class MainWindow(QMainWindow):
         if stats is None:
             text = "No included pixels"
         else:
-            text = f"Avg {stats[0]:.2f}  SD {stats[1]:.2f}"
+            decimals = heatmap_decimals(self.current_heatmap)
+            text = f"Avg {stats[0]:.{decimals}f}  SD {stats[1]:.{decimals}f}"
         self.heatmap_preview.statistics_label.setText(text)
         self.heatmap_preview.statistics_label.show()
         self._refresh_heatmap_points()
@@ -5466,7 +5543,7 @@ class MainWindow(QMainWindow):
         if mask is not None and not mask[y, x]:
             value_text = "masked"
         else:
-            value_text = f"{values[y, x]:.2f}"
+            value_text = f"{values[y, x]:.{heatmap_decimals(self.current_heatmap)}f}"
         label.setText(f"x: {x}  y: {y}  value: {value_text}")
         label.show()
 
@@ -5610,6 +5687,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "heatmap_preview"):
             return
         values, mask = self._cached_heatmap_values_and_mask()
+        dp = heatmap_decimals(self.current_heatmap)
         for index, point in enumerate(self._heatmap_points, start=1):
             if values is not None:
                 height, width = values.shape[:2]
@@ -5626,9 +5704,9 @@ class MainWindow(QMainWindow):
                     before = self._heatmap_point_value(point, channel[0], mask)
                     after = self._heatmap_point_value(point, channel[1], mask)
                     text = (
-                        f"Before {before[0]:.2f}  SD {before[1]:.2f}\n"
-                        f"After {after[0]:.2f}  SD {after[1]:.2f}\n"
-                        f"Change {stats[0]:.2f}  SD {stats[1]:.2f}"
+                        f"Before {before[0]:.{dp}f}  SD {before[1]:.{dp}f}\n"
+                        f"After {after[0]:.{dp}f}  SD {after[1]:.{dp}f}\n"
+                        f"Change {stats[0]:.{dp}f}  SD {stats[1]:.{dp}f}"
                     )
                 else:
                     text = None
@@ -5636,7 +5714,7 @@ class MainWindow(QMainWindow):
                 stats = None
                 text = None
             if text is None:
-                text = "No unmasked pixels" if stats is None else f"Avg {stats[0]:.2f}  SD {stats[1]:.2f}"
+                text = "No unmasked pixels" if stats is None else f"Avg {stats[0]:.{dp}f}  SD {stats[1]:.{dp}f}"
             point["title"].setText(f"Point {index}")
             point["value_label"].setText(text)
             point["row"].setStyleSheet(
@@ -5683,7 +5761,12 @@ class MainWindow(QMainWindow):
         if not self._images_ready() or any(self.images[key].pixels.get("rgb") is None for key in self._active_image_keys()):
             QMessageBox.warning(self, "Missing input", "Load the selected images before running the analysis.")
             return
-        if self.analysis_options.per_pixel_comparison and not self.analysis_options.heatmap_metrics:
+        normal_maps = self.analysis_mode == AnalysisMode.NORMAL_MAPS
+        if normal_maps and not enabled_normal_metrics(self.analysis_options):
+            QMessageBox.warning(self, "Missing normal map metric", "Select at least one normal map metric.")
+            return
+        if (not normal_maps and self.analysis_options.per_pixel_comparison
+                and not self.analysis_options.heatmap_metrics):
             QMessageBox.warning(self, "Missing heatmap comparison", "Select at least one heatmap comparison.")
             return
 
@@ -5704,6 +5787,7 @@ class MainWindow(QMainWindow):
             self,
         )
         self._analysis_started_mask_revision = self._mask_revision
+        self._analysis_started_input_revision = self._input_revision
         self._begin_progress(self._analysis_thread, self.cancel_analysis, "Starting analysis...")
         self._analysis_thread.progress.connect(self._analysis_progress)
         self._analysis_thread.finished.connect(self._analysis_finished)
@@ -5754,16 +5838,19 @@ class MainWindow(QMainWindow):
             self.report.setPlainText(summary_lines + "\n")
             self._analysis_result = thread.result
             self._analysis_table = thread.table_rows
+            self._analysis_table_columns = thread.table_columns
             self._analysis_image_rows = thread.image_rows
             self._analysis_time = datetime.now()
             self._update_export_actions()
             self._analysis_snapshot = thread.options.to_dict()
             self._analysis_mask_revision = self._analysis_started_mask_revision
+            self._analysis_input_revision = self._analysis_started_input_revision
+            noun = "normal map" if thread.normal_maps else "image"
             if not thread.after_images:
-                noun = "image" if len(thread.before_images) == 1 else "images"
+                noun = noun if len(thread.before_images) == 1 else noun + "s"
                 self.status_label.setText(f"Analysis complete. The report describes the {noun}.")
             else:
-                self.status_label.setText("Analysis complete. The report compares the before and after images.")
+                self.status_label.setText(f"Analysis complete. The report compares the before and after {noun}s.")
             if self._progress_thread is thread:
                 self.unified_progress_bar.setValue(100)
                 self.unified_progress_label.setText(f"Analysis complete ({thread.total_tasks}/{thread.total_tasks}).")

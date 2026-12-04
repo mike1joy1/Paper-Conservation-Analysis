@@ -16,12 +16,16 @@ def load_image(path: str | Path) -> np.ndarray:
     if image.shape[-1] == 4:
         image = image[..., :3]
 
+    # Scale by the source integer range (e.g. 255 or 65535) before the float conversion loses it.
+    source_dtype = image.dtype
     image = np.asarray(image, dtype=np.float32)
-    if image.dtype.kind in {"u", "i"}:
-        max_value = np.iinfo(image.dtype).max
+    if source_dtype.kind in {"u", "i"}:
+        max_value = np.iinfo(source_dtype).max
         if max_value > 1:
             image = image / float(max_value)
-    elif image.max() > 1.0:
+    elif source_dtype == bool:
+        pass
+    elif image.size and image.max() > 1.0:
         image = image / 255.0
 
     return image.astype(np.float32)

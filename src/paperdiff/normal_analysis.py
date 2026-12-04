@@ -13,7 +13,9 @@ from scipy import ndimage
 
 __all__ = [
     "load_normal_map",
+    "normals_from_rgb",
     "normalize_normals",
+    "smooth_normals",
     "compute_roughness",
     "compute_macro_tilt",
     "compute_mean_curvature",
@@ -42,11 +44,10 @@ def load_normal_map(
         Normal map as float32 array of shape (H, W, 3) with unit vectors.
     """
     from skimage import io
-    from pathlib import Path
-    
+
     # Load image without color profile conversion
     image = io.imread(path)
-    
+
     # Ensure RGB (drop alpha if present)
     if image.ndim == 2:
         raise ValueError(f"Expected RGB normal map, got grayscale at {path}")
@@ -54,7 +55,7 @@ def load_normal_map(
         image = image[..., :3]
     if image.shape[-1] != 3:
         raise ValueError(f"Expected RGB normal map, got shape {image.shape} at {path}")
-    
+
     # Convert to float32 in [0, 1] range
     image_float = np.asarray(image, dtype=np.float32)
     if image.dtype.kind in {"u", "i"}:
@@ -62,19 +63,31 @@ def load_normal_map(
         image_float = image_float / float(max_value)
     elif image_float.max() > 1.0:
         image_float = image_float / 255.0
-    
-    # Unpack RGB [0, 1] to normals [-1, 1]
-    normals = 2.0 * image_float - 1.0
-    
-    # Normalize to unit vectors
-    normals = normalize_normals(normals)
-    
-    # Apply Y inversion if DirectX convention is requested
+
+    return normals_from_rgb(image_float, invert_y=invert_y)
+
+
+def normals_from_rgb(rgb: np.ndarray, invert_y: bool = False) -> np.ndarray:
+    """Unpack an RGB normal map already scaled to [0, 1] into unit normal vectors.
+
+    This is the conversion used by the app, whose loaded images hold RGB in [0, 1].
+    The result uses the OpenGL convention (+Y towards the top of the image);
+    invert_y converts a DirectX (+Y down) map to that convention.
+
+    Args:
+        rgb: Array of shape (H, W, 3) with values in [0, 1]
+        invert_y: If True, flip the green (Y) component
+
+    Returns:
+        Normal map as float32 array of shape (H, W, 3) with unit vectors.
+    """
+    rgb = np.asarray(rgb, dtype=np.float32)
+    if rgb.ndim != 3 or rgb.shape[-1] != 3:
+        raise ValueError(f"Expected an RGB normal map of shape (H, W, 3), got {rgb.shape}")
+    normals = 2.0 * rgb - 1.0
     if invert_y:
         normals[..., 1] *= -1.0
-        normals = normalize_normals(normals)
-    
-    return normals.astype(np.float32)
+    return normalize_normals(normals)
 
 
 def normalize_normals(normals: np.ndarray) -> np.ndarray:
@@ -93,6 +106,19 @@ def normalize_normals(normals: np.ndarray) -> np.ndarray:
     # Handle any remaining NaNs
     result = np.nan_to_num(result, nan=0.0, posinf=0.0, neginf=0.0)
     return np.asarray(result, dtype=np.float32)
+
+
+def smooth_normals(normals: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian-smooth each normal component, then re-normalise (vector average).
+
+    A sigma of zero or less returns the normals unchanged.
+    """
+    if sigma is None or sigma <= 0:
+        return np.asarray(normals, dtype=np.float32)
+    smoothed = np.empty_like(normals, dtype=np.float32)
+    for c in range(3):
+        smoothed[..., c] = ndimage.gaussian_filter(normals[..., c], sigma=sigma, mode='reflect')
+    return normalize_normals(smoothed)
 
 
 def compute_roughness(
@@ -148,18 +174,8 @@ def compute_macro_tilt(
     Returns:
         Tilt angle map of shape (H, W), values in [0, 180] degrees
     """
-    # Smooth the normal field
-    normals_smooth = np.zeros_like(normals)
-    for c in range(3):
-        normals_smooth[..., c] = ndimage.gaussian_filter(
-            normals[..., c],
-            sigma=sigma,
-            mode='reflect'
-        )
-    
-    # Re-normalize after smoothing
-    normals_smooth = normalize_normals(normals_smooth)
-    
+    normals_smooth = smooth_normals(normals, sigma)
+
     # Compute tilt angle: alpha = arccos(n_z)
     # Clamp to avoid numerical issues with arccos
     nz = np.clip(normals_smooth[..., 2], -1.0, 1.0)
@@ -174,32 +190,26 @@ def compute_macro_tilt(
 def compute_mean_curvature(
     normals: np.ndarray,
 ) -> np.ndarray:
-    """Compute mean curvature magnitude from normal map.
-    
-    Uses the relationship H = -0.5 * (∂p/∂y + ∂q/∂x) where
-    p = -n_x/n_z and q = -n_y/n_z are surface slopes (assuming n_z > 0).
-    
+    """Compute signed mean curvature (1/pixel) from a normal map.
+
+    For a surface z(x, y) the unit normal is n = (-p, -q, 1) / sqrt(1 + p² + q²)
+    with p = ∂z/∂x and q = ∂z/∂y, and the mean curvature is exactly
+    H = ½ ∇·(∇z / sqrt(1 + |∇z|²)) = -½ (∂n_x/∂x + ∂n_y/∂y).
+    Working from the unit normal avoids dividing by n_z.
+
+    Normals use the OpenGL convention (+Y towards the top of the image), while
+    array rows increase downwards, so ∂/∂y = -∂/∂row.
+    A convex dome gives negative H; use np.abs for the magnitude |H|.
+
     Args:
         normals: Normal map array of shape (H, W, 3) with unit vectors
-    
+
     Returns:
-        Mean curvature magnitude map of shape (H, W), typically in [-1, 1]
+        Signed mean curvature map of shape (H, W) in 1/pixel
     """
-    # Avoid division by zero
-    nz = np.maximum(normals[..., 2], 1e-4)
-    
-    # Compute surface slopes
-    p = -normals[..., 0] / nz
-    q = -normals[..., 1] / nz
-    
-    # Compute gradients (using numpy.gradient for 2D)
-    # gradient returns (∂/∂y, ∂/∂x) for input arranged as (y, x)
-    dp_dy, dp_dx = np.gradient(p)
-    dq_dy, dq_dx = np.gradient(q)
-    
-    # Mean curvature: H = -0.5 * (∂p/∂y + ∂q/∂x)
-    H = -0.5 * (dp_dy + dq_dx)
-    
+    dnx_dx = np.gradient(normals[..., 0], axis=1)
+    dny_drow = np.gradient(normals[..., 1], axis=0)
+    H = -0.5 * (dnx_dx - dny_drow)
     return np.asarray(H, dtype=np.float32)
 
 
@@ -226,21 +236,8 @@ def compute_angular_deviation(
     
     # Apply optional pre-blur
     if pre_blur_sigma > 0.0:
-        normals_before = np.zeros_like(normals_before)
-        normals_after = np.zeros_like(normals_after)
-        for c in range(3):
-            normals_before[..., c] = ndimage.gaussian_filter(
-                normals_before[..., c],
-                sigma=pre_blur_sigma,
-                mode='reflect'
-            )
-            normals_after[..., c] = ndimage.gaussian_filter(
-                normals_after[..., c],
-                sigma=pre_blur_sigma,
-                mode='reflect'
-            )
-        normals_before = normalize_normals(normals_before)
-        normals_after = normalize_normals(normals_after)
+        normals_before = smooth_normals(normals_before, pre_blur_sigma)
+        normals_after = smooth_normals(normals_after, pre_blur_sigma)
     
     # Compute dot products
     dot_products = np.sum(normals_before * normals_after, axis=-1)
