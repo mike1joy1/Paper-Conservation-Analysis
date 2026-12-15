@@ -1639,17 +1639,7 @@ class MainWindow(QMainWindow):
             "QTabBar::tab:disabled { color: #808080; }"
         )
 
-        # The (i) help button sits at the right-hand end of the tab bar.
         self.help_window = None
-        self.help_button = QToolButton()
-        self.help_button.setText("ⓘ")
-        self.help_button.setAutoRaise(True)
-        self.help_button.setCursor(Qt.PointingHandCursor)
-        self.help_button.setToolTip("Help: workflow and options guide")
-        self.help_button.setAccessibleName("Help")
-        self.help_button.setStyleSheet("QToolButton { font-size: 18px; padding: 0px 6px; }")
-        self.help_button.clicked.connect(self._show_help)
-        self.tab_widget.setCornerWidget(self.help_button, Qt.TopRightCorner)
 
         # Create central widget with tab widget and unified progress bar at bottom
         central_widget = QWidget()
@@ -1745,8 +1735,31 @@ class MainWindow(QMainWindow):
         self._refresh_disabled_tooltips()
         self._refresh_preview_box_sizes()
 
-    def _show_help(self):
-        """Open the help guide, or bring it to the front if it is already open."""
+    def _make_help_button(self):
+        """Create the (i) button shown at the right of each tab's action bar."""
+        button = QToolButton()
+        button.setObjectName("helpButton")
+        button.setText("ⓘ")
+        button.setAutoRaise(True)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setToolTip("Help for this tab")
+        button.setAccessibleName("Help")
+        button.setStyleSheet("QToolButton { font-size: 18px; padding: 0px 4px; }")
+        button.clicked.connect(lambda: self._show_help(self._help_section_for_tab(self.tab_widget.currentWidget())))
+        return button
+
+    def _help_section_for_tab(self, tab):
+        """The docs/help.md heading anchor that describes a tab (anchors follow GitHub's heading style)."""
+        return {
+            self.load_tab: "1-load-images",
+            self.mask_tab: "2-mask",
+            self.check_alignment_tab: "3-align",
+            self.analysis_options_tab: "4-analysis",
+            self.image_results_tab: "5-heatmap",
+        }.get(tab)
+
+    def _show_help(self, section=None):
+        """Open the help guide at a section, or bring it to the front if it is already open."""
         if self.help_window is None:
             self.help_window = HelpWindow(self)
             icon_path = get_icon_path()
@@ -1756,6 +1769,9 @@ class MainWindow(QMainWindow):
         self.help_window.show()
         self.help_window.raise_()
         self.help_window.activateWindow()
+        if section:
+            # Wait until the window has its final size, so the heading lands at the top of the view.
+            QTimer.singleShot(0, lambda: self.help_window.browser.scrollToAnchor(section))
 
     def _begin_progress(self, thread, cancel, text):
         """Display and enable cancellation for the most recently started process."""
@@ -1802,7 +1818,11 @@ class MainWindow(QMainWindow):
         for child in widget.children():
             if not isinstance(child, QWidget):
                 continue
-            if child.objectName() == "settingsScrollArea":
+            if child.objectName() == "helpButton":
+                continue  # Help is available on every tab, even before images are loaded.
+            if child.objectName() == "workflowActionBar":
+                self._apply_content_enabled(child, enabled)
+            elif child.objectName() == "settingsScrollArea":
                 child.widget().setEnabled(enabled)
             elif child.findChild(QScrollArea, "settingsScrollArea") is not None:
                 self._apply_content_enabled(child, enabled)
@@ -2453,10 +2473,17 @@ class MainWindow(QMainWindow):
         action_bar.setMinimumHeight(42)
         action_bar.setStyleSheet(self._action_bar_style())
         self._action_bars = getattr(self, "_action_bars", []) + [action_bar]
-        actions = QHBoxLayout(action_bar)
-        actions.setContentsMargins(9, 5, 9, 5)
+        bar_layout = QHBoxLayout(action_bar)
+        bar_layout.setContentsMargins(9, 5, 9, 5)
+        bar_layout.setSpacing(6)
+        # The tab's own buttons go on the left; the help button stays at the right-hand end.
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(6)
         actions.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        bar_layout.addLayout(actions)
+        bar_layout.addStretch(1)
+        bar_layout.addWidget(self._make_help_button())
         page_layout.addWidget(action_bar)
 
         columns = QHBoxLayout()
