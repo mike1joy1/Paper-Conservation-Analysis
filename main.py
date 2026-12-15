@@ -45,8 +45,20 @@ def get_icon_path():
     
     return None
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QSize, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFontDatabase
+
+def get_help_path():
+    """Get the path to the bundled help file (PyInstaller unpacks data files to sys._MEIPASS)."""
+    base_path = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT))
+    return base_path / "docs" / "help.md"
+
+
+HELP_ONLINE_URL = "https://github.com/mike1joy1/Paper-Conservation-Analysis/blob/main/docs/help.md"
+
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QSize, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QFont, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFontDatabase,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -82,6 +94,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTabWidget,
     QToolButton,
+    QTextBrowser,
     QTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
@@ -1468,6 +1481,90 @@ class PreviewSelectorScrollArea(QScrollArea):
         event.accept()
 
 
+class HelpWindow(QWidget):
+    """A separate window that shows the Markdown help guide (docs/help.md)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Window)
+        self.setWindowTitle("Paper Conservation Analysis — Help")
+        self.resize(760, 820)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 8)
+        layout.setSpacing(8)
+
+        self.browser = QTextBrowser()
+        self.browser.setFrameShape(QFrame.NoFrame)
+        # Links are handled here so "#heading" links scroll within the guide and web links open in the browser.
+        self.browser.setOpenLinks(False)
+        self.browser.anchorClicked.connect(self._open_link)
+        self.browser.document().setDocumentMargin(24)
+        layout.addWidget(self.browser, 1)
+
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(12, 0, 12, 0)
+        top_button = QPushButton("Back to top")
+        top_button.clicked.connect(lambda: self.browser.verticalScrollBar().setValue(0))
+        online_button = QPushButton("View online")
+        online_button.setToolTip("Open the latest version of this guide on GitHub.")
+        online_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(HELP_ONLINE_URL)))
+        close_button = QPushButton("Close")
+        close_button.clicked.connect(self.close)
+        buttons.addWidget(top_button)
+        buttons.addStretch(1)
+        buttons.addWidget(online_button)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+
+    def load(self):
+        """(Re)read the help file, so edits show the next time the window is opened."""
+        path = get_help_path()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            text = f"# Help unavailable\n\nThe help file could not be found at `{path}`.\n\nSee {HELP_ONLINE_URL}"
+        document = self.browser.document()
+        # Relative image paths in the Markdown (e.g. images/mask.png) are resolved from the docs folder.
+        document.setBaseUrl(QUrl.fromLocalFile(str(path.parent) + "/"))
+        scroll = self.browser.verticalScrollBar().value()
+        self.browser.setMarkdown(text)
+        self._add_heading_anchors()
+        self.browser.verticalScrollBar().setValue(scroll)
+
+    @staticmethod
+    def heading_slug(text):
+        """Make a GitHub-style anchor name, so the same "#links" work in the app and on GitHub."""
+        slug = re.sub(r"[^\w\- ]", "", text.strip().lower())
+        return slug.replace(" ", "-")
+
+    def _add_heading_anchors(self):
+        """Give each heading an anchor name; Qt's Markdown reader does not create them."""
+        document = self.browser.document()
+        block = document.begin()
+        seen = {}
+        while block.isValid():
+            if block.blockFormat().headingLevel() > 0 and block.text().strip():
+                slug = self.heading_slug(block.text())
+                # Like GitHub, repeated headings get -1, -2, ... appended.
+                count = seen.get(slug, 0)
+                seen[slug] = count + 1
+                if count:
+                    slug = f"{slug}-{count}"
+                cursor = QTextCursor(block)
+                cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                char_format = cursor.charFormat()
+                char_format.setAnchor(True)
+                char_format.setAnchorNames([slug])
+                cursor.mergeCharFormat(char_format)
+            block = block.next()
+
+    def _open_link(self, url):
+        if url.scheme() in ("", "file") and url.hasFragment() and not url.path().strip("/"):
+            self.browser.scrollToAnchor(url.fragment())
+        elif url.scheme() in ("http", "https", "mailto"):
+            QDesktopServices.openUrl(url)
+
+
 class MainWindow(QMainWindow):
     """The main window containing the analysis workflow."""
 
@@ -1541,6 +1638,18 @@ class MainWindow(QMainWindow):
         self.tab_widget.setStyleSheet(
             "QTabBar::tab:disabled { color: #808080; }"
         )
+
+        # The (i) help button sits at the right-hand end of the tab bar.
+        self.help_window = None
+        self.help_button = QToolButton()
+        self.help_button.setText("ⓘ")
+        self.help_button.setAutoRaise(True)
+        self.help_button.setCursor(Qt.PointingHandCursor)
+        self.help_button.setToolTip("Help: workflow and options guide")
+        self.help_button.setAccessibleName("Help")
+        self.help_button.setStyleSheet("QToolButton { font-size: 18px; padding: 0px 6px; }")
+        self.help_button.clicked.connect(self._show_help)
+        self.tab_widget.setCornerWidget(self.help_button, Qt.TopRightCorner)
 
         # Create central widget with tab widget and unified progress bar at bottom
         central_widget = QWidget()
@@ -1635,6 +1744,18 @@ class MainWindow(QMainWindow):
         self.alignment_checkbox.toggled.connect(self._refresh_tab_statuses)
         self._refresh_disabled_tooltips()
         self._refresh_preview_box_sizes()
+
+    def _show_help(self):
+        """Open the help guide, or bring it to the front if it is already open."""
+        if self.help_window is None:
+            self.help_window = HelpWindow(self)
+            icon_path = get_icon_path()
+            if icon_path:
+                self.help_window.setWindowIcon(QIcon(str(icon_path)))
+        self.help_window.load()
+        self.help_window.show()
+        self.help_window.raise_()
+        self.help_window.activateWindow()
 
     def _begin_progress(self, thread, cancel, text):
         """Display and enable cancellation for the most recently started process."""
@@ -3643,7 +3764,7 @@ class MainWindow(QMainWindow):
         self.mask_threshold_slider.setRange(0, 255)
         self.mask_threshold_slider.setValue(80)
         self.mask_threshold_slider.setFixedHeight(18)
-        self.mask_threshold_label = QLabel("Luminance threshold: 80")
+        self.mask_threshold_label = QLabel("Luminance threshold:")
         self.mask_threshold_slider.setEnabled(True)
         self.mask_threshold_slider.valueChanged.connect(self._update_threshold_label)
         settings_layout.addWidget(self.mask_threshold_label)
@@ -3659,10 +3780,7 @@ class MainWindow(QMainWindow):
         self.reference_weight_slider.setValue(50)
         self.reference_weight_slider.setEnabled(False)
         self.reference_weight_slider.setFixedHeight(18)
-        self.reference_weight_label = QLabel("Reference weight: 0.50")
-        self.reference_weight_slider.valueChanged.connect(
-            lambda value: self.reference_weight_label.setText(f"Reference weight: {value / 100.0:.2f}")
-        )
+        self.reference_weight_label = QLabel("Reference weight:")
         settings_layout.addWidget(self.reference_weight_label)
         settings_layout.addLayout(self._slider_with_editor(self.reference_weight_slider, 50, divisor=100))
 
@@ -3672,10 +3790,7 @@ class MainWindow(QMainWindow):
         self.mask_border_slider.setRange(0, 20)
         self.mask_border_slider.setValue(4)
         self.mask_border_slider.setFixedHeight(18)
-        self.mask_border_label = QLabel("Mask border: 4 px")
-        self.mask_border_slider.valueChanged.connect(
-            lambda value: self.mask_border_label.setText(f"Mask border: {value} px")
-        )
+        self.mask_border_label = QLabel("Mask border (px):")
         settings_layout.addWidget(self.mask_border_label)
         settings_layout.addLayout(self._slider_with_editor(self.mask_border_slider, 4))
 
@@ -3873,7 +3988,6 @@ class MainWindow(QMainWindow):
             self.srgb_scale_input.blockSignals(True)
             self.srgb_scale_input.setText(f"{options.srgb_scale:.1f}")
             self.srgb_scale_input.blockSignals(False)
-            self.srgb_scale_label.setText(f"sRGB scale: {options.srgb_scale:.1f}")
 
         for attr, (label, title, slider, line_edit) in getattr(self, "ceilab_scale_controls", {}).items():
             value = getattr(options, attr)
@@ -3883,7 +3997,6 @@ class MainWindow(QMainWindow):
             line_edit.blockSignals(True)
             line_edit.setText(f"{value:.1f}")
             line_edit.blockSignals(False)
-            label.setText(f"{title}: {value:.1f}")
 
         for attr in getattr(self, "scale_reset_buttons", {}):
             self._update_scale_reset_button(attr)
@@ -3956,7 +4069,7 @@ class MainWindow(QMainWindow):
             self.mask_threshold_label.setWordWrap(True)
             self.mask_threshold_label.setStyleSheet("color: #808080; font-style: italic;")
         else:
-            self.mask_threshold_label.setText(f"Luminance threshold: {value}")
+            self.mask_threshold_label.setText("Luminance threshold:")
             self.mask_threshold_label.setStyleSheet("")
 
     def _refresh_analysis_options_ui(self):
@@ -4097,7 +4210,7 @@ class MainWindow(QMainWindow):
         )
         mean_layout.addWidget(self.lab_comparison_checkbox)
 
-        self.srgb_scale_label = QLabel(f"sRGB scale: {self.analysis_options.srgb_scale:.1f}")
+        self.srgb_scale_label = QLabel("sRGB scale:")
         self.srgb_scale_label.setToolTip(
             "Set the scale for sRGB values (at 1.0, values range 0-1). Also applies to heatmap channels."
         )
@@ -4121,7 +4234,6 @@ class MainWindow(QMainWindow):
             self.srgb_scale_input.blockSignals(True)
             self.srgb_scale_input.setText(f"{value:.1f}")
             self.srgb_scale_input.blockSignals(False)
-            self.srgb_scale_label.setText(f"sRGB scale: {value:.1f}")
         
         def update_srgb_scale_from_input():
             try:
@@ -4131,7 +4243,6 @@ class MainWindow(QMainWindow):
                 self.srgb_scale_slider.setValue(int(value))
                 self.srgb_scale_slider.blockSignals(False)
                 self.analysis_options.srgb_scale = value
-                self.srgb_scale_label.setText(f"sRGB scale: {value:.1f}")
             except ValueError:
                 self.srgb_scale_input.setText(str(int(self.srgb_scale_slider.value())))
         
@@ -4149,7 +4260,7 @@ class MainWindow(QMainWindow):
             ("ceilab_ab_scale", "CEILAB a*/b* scale",
              "a* and b* are shown from minus to plus this value (commonly clamped to -128..127). Also applies to heatmap channels.", "128.0"),
         ):
-            label = QLabel(f"{title}: {getattr(self.analysis_options, attr):.1f}")
+            label = QLabel(f"{title}:")
             label.setToolTip(tip)
             mean_layout.addWidget(label)
 
@@ -4170,7 +4281,6 @@ class MainWindow(QMainWindow):
                 line_edit.blockSignals(True)
                 line_edit.setText(f"{value:.1f}")
                 line_edit.blockSignals(False)
-                label.setText(f"{title}: {value:.1f}")
 
             def from_input(attr=attr, title=title, label=label, slider=slider, line_edit=line_edit):
                 try:
@@ -4182,7 +4292,6 @@ class MainWindow(QMainWindow):
                 slider.setValue(int(value))
                 slider.blockSignals(False)
                 setattr(self.analysis_options, attr, value)
-                label.setText(f"{title}: {value:.1f}")
 
             slider.valueChanged.connect(from_slider)
             line_edit.editingFinished.connect(from_input)
@@ -4240,9 +4349,8 @@ class MainWindow(QMainWindow):
         )
         normal_map_metrics_layout.addWidget(self.macro_tilt_enabled_checkbox)
         
-        macro_tilt_sigma_row = QHBoxLayout()
-        self.macro_tilt_sigma_label = QLabel(f"Macro Smoothing Sigma: {self.analysis_options.macro_tilt_sigma:.1f} px")
-        macro_tilt_sigma_row.addWidget(self.macro_tilt_sigma_label)
+        self.macro_tilt_sigma_label = QLabel("Macro Smoothing Sigma (px):")
+        normal_map_metrics_layout.addWidget(self.macro_tilt_sigma_label)
         self.macro_tilt_sigma_slider = QSlider(Qt.Horizontal)
         self.macro_tilt_sigma_slider.setToolTip("Gaussian smoothing sigma (pixels)")
         self.macro_tilt_sigma_slider.setRange(0, 100)
@@ -4251,11 +4359,10 @@ class MainWindow(QMainWindow):
         
         def update_macro_tilt_sigma(value):
             self.analysis_options.macro_tilt_sigma = float(value)
-            self.macro_tilt_sigma_label.setText(f"Macro Smoothing Sigma: {value:.1f} px")
         
         self.macro_tilt_sigma_slider.valueChanged.connect(update_macro_tilt_sigma)
-        macro_tilt_sigma_row.addWidget(self.macro_tilt_sigma_slider)
-        normal_map_metrics_layout.addLayout(macro_tilt_sigma_row)
+        normal_map_metrics_layout.addLayout(self._slider_with_editor(
+            self.macro_tilt_sigma_slider, int(analysis_options().macro_tilt_sigma)))
         
         # Mean Curvature metric
         self.curvature_enabled_checkbox = QCheckBox("Mean Curvature (Δ|H|)")
@@ -4275,9 +4382,8 @@ class MainWindow(QMainWindow):
         )
         normal_map_metrics_layout.addWidget(self.angular_deviation_enabled_checkbox)
         
-        angular_deviation_sigma_row = QHBoxLayout()
-        self.angular_deviation_sigma_label = QLabel(f"Pre-blur Sigma: {self.analysis_options.angular_deviation_blur_sigma:.1f} px")
-        angular_deviation_sigma_row.addWidget(self.angular_deviation_sigma_label)
+        self.angular_deviation_sigma_label = QLabel("Pre-blur Sigma (px):")
+        normal_map_metrics_layout.addWidget(self.angular_deviation_sigma_label)
         self.angular_deviation_sigma_slider = QSlider(Qt.Horizontal)
         self.angular_deviation_sigma_slider.setToolTip("Pre-compute smoothing sigma (pixels)")
         self.angular_deviation_sigma_slider.setRange(0, 50)
@@ -4286,11 +4392,10 @@ class MainWindow(QMainWindow):
         
         def update_angular_deviation_sigma(value):
             self.analysis_options.angular_deviation_blur_sigma = float(value)
-            self.angular_deviation_sigma_label.setText(f"Pre-blur Sigma: {value:.1f} px")
         
         self.angular_deviation_sigma_slider.valueChanged.connect(update_angular_deviation_sigma)
-        angular_deviation_sigma_row.addWidget(self.angular_deviation_sigma_slider)
-        normal_map_metrics_layout.addLayout(angular_deviation_sigma_row)
+        normal_map_metrics_layout.addLayout(self._slider_with_editor(
+            self.angular_deviation_sigma_slider, int(analysis_options().angular_deviation_blur_sigma)))
         
         self.normal_metrics_group.setVisible(False)
 
@@ -4358,10 +4463,7 @@ class MainWindow(QMainWindow):
             lambda value: self.analysis_options.sync_from_ui(heatmap_grid_size_x=value)
         )
 
-        heatmap_label_x = QLabel(f"Heatmap grid divisions: {self.analysis_options.heatmap_grid_size_x}")
-        self.heatmap_grid_slider_x.valueChanged.connect(
-            lambda value: heatmap_label_x.setText(f"Heatmap x divisions: {value}")
-        )
+        heatmap_label_x = QLabel("Heatmap x divisions:")
         heatmap_layout.addWidget(heatmap_label_x)
         heatmap_layout.addLayout(self._slider_with_editor(
             self.heatmap_grid_slider_x, analysis_options().heatmap_grid_size_x))
@@ -4376,10 +4478,7 @@ class MainWindow(QMainWindow):
             lambda value: self.analysis_options.sync_from_ui(heatmap_grid_size_y=value)
         )
 
-        heatmap_label_y = QLabel(f"Heatmap grid divisions: {self.analysis_options.heatmap_grid_size_y}")
-        self.heatmap_grid_slider_y.valueChanged.connect(
-            lambda value: heatmap_label_y.setText(f"Heatmap y divisions: {value}")
-        )
+        heatmap_label_y = QLabel("Heatmap y divisions:")
         heatmap_layout.addWidget(heatmap_label_y)
         heatmap_layout.addLayout(self._slider_with_editor(
             self.heatmap_grid_slider_y, analysis_options().heatmap_grid_size_y))
@@ -4981,14 +5080,15 @@ class MainWindow(QMainWindow):
         self.heatmap_add_point_button.setCheckable(True)
         self.heatmap_add_point_button.setToolTip("Click, then click the heatmap to add a point.")
         points_layout.addWidget(self.heatmap_add_point_button)
-        self.heatmap_point_radius_label = QLabel("Radius: 10 px")
+        self.heatmap_point_radius_label = QLabel("Radius (px):")
         points_layout.addWidget(self.heatmap_point_radius_label)
         self.heatmap_point_radius_slider = QSlider(Qt.Horizontal)
         self.heatmap_point_radius_slider.setRange(0, 200)
         self.heatmap_point_radius_slider.setValue(10)
         self.heatmap_point_radius_slider.setToolTip("Radius in pixels of the next point; 0 uses just the clicked pixel.")
         self.heatmap_point_radius_slider.valueChanged.connect(self._heatmap_point_radius_changed)
-        points_layout.addWidget(self.heatmap_point_radius_slider)
+        self.heatmap_point_radius_slider.setFixedHeight(18)
+        points_layout.addLayout(self._slider_with_editor(self.heatmap_point_radius_slider, 10))
         self._add_options_heading(points_layout, "Current points")
         self.heatmap_no_points_label = QLabel("No points yet. Click \"Add point\" above, then click the heatmap to add one.")
         self.heatmap_no_points_label.setWordWrap(True)
@@ -5013,6 +5113,9 @@ class MainWindow(QMainWindow):
             painter.end()
             self.heatmap_palette.addItem(QIcon(pixmap), name)
         self.heatmap_palette.setIconSize(QSize(100, 16))
+        self.heatmap_palette.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.heatmap_palette.setMinimumContentsLength(6)
+        self.heatmap_palette.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.heatmap_palette.setToolTip("Choose a standard colour gradient for the heatmap.")
         self.heatmap_palette.currentIndexChanged.connect(self._display_heatmap)
         settings_layout.addWidget(self.heatmap_palette)
@@ -5030,7 +5133,6 @@ class MainWindow(QMainWindow):
         self._heatmap_image_buttons = []
         for key, title in (("low", "Low value"), ("high", "High value")):
             settings_layout.addWidget(QLabel(title))
-            presets = QHBoxLayout()
             bound_button = QPushButton("Min possible" if key == "low" else "Max possible")
             bound_button.setToolTip(f"Set the {title.lower()} to the slider's limit.")
             bound_button.clicked.connect(lambda checked=False, k=key: self._set_heatmap_bound_value(k))
@@ -5038,16 +5140,14 @@ class MainWindow(QMainWindow):
             image_button.setToolTip(f"Set the {title.lower()} from the currently selected region.")
             image_button.clicked.connect(lambda checked=False, k=key: self._set_heatmap_image_value(k))
             self._heatmap_image_buttons.append(image_button)
-            presets.addWidget(bound_button)
-            presets.addWidget(image_button)
-            settings_layout.addLayout(presets)
+            settings_layout.addLayout(self._button_row(bound_button, image_button))
             slider = QSlider(Qt.Horizontal)
             slider.setRange(0, 100000)
             slider.setFixedHeight(18)
             slider.setTracking(False)
             slider.setToolTip(f"Set the {title.lower()} of the heatmap colour scale.")
             editor = QLineEdit()
-            editor.setMaximumWidth(70)
+            editor.setMaximumWidth(56)
             editor.setToolTip("Or type the value directly.")
             reset = self._make_reset_button("default value")
             reset.setToolTip(f"Reset the {title.lower()} to its default.")
@@ -5076,6 +5176,7 @@ class MainWindow(QMainWindow):
         self.heatmap_mask_mode = QComboBox()
         self.heatmap_mask_mode.addItems(("Scale minimum", "Manual colour", "Closest point"))
         self.heatmap_mask_mode.setToolTip("Choose how excluded pixels are displayed.")
+        self.heatmap_mask_mode.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.heatmap_mask_mode.currentIndexChanged.connect(self._heatmap_mask_mode_changed)
         settings_layout.addWidget(self.heatmap_mask_mode)
         self.heatmap_mask_colour = QColor("black")
@@ -5563,7 +5664,6 @@ class MainWindow(QMainWindow):
         return float(np.mean(included)), float(np.std(included))
 
     def _heatmap_point_radius_changed(self, radius):
-        self.heatmap_point_radius_label.setText(f"Radius: {radius} px")
         self.heatmap_preview.set_placing_radius(radius)
 
     def _place_heatmap_point(self, x, y):
@@ -5609,6 +5709,8 @@ class MainWindow(QMainWindow):
             spin.setRange(0, 1_000_000)
             spin.setValue(point[key])
             spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setMinimumWidth(0)
+            spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             spin.setToolTip(tip)
             spin.valueChanged.connect(lambda value, p=point, k=key: self._heatmap_point_edited(p, k, value))
             grid.addWidget(QLabel(caption), 1, column, alignment=Qt.AlignHCenter)
