@@ -46,18 +46,34 @@ def get_icon_path():
     return None
 
 
-def get_help_path():
-    """Get the path to the bundled help file (PyInstaller unpacks data files to sys._MEIPASS)."""
+def get_bundled_path(*parts):
+    """Get the path to a bundled data file (PyInstaller unpacks data files to sys._MEIPASS)."""
     base_path = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT))
-    return base_path / "docs" / "help.md"
+    return base_path.joinpath(*parts)
+
+
+def get_help_path():
+    return get_bundled_path("docs", "help.md")
+
+
+def get_readme_path():
+    return get_bundled_path("README.md")
 
 
 HELP_ONLINE_URL = "https://github.com/mike1joy1/Paper-Conservation-Analysis/blob/main/docs/help.md"
+README_ONLINE_URL = "https://github.com/mike1joy1/Paper-Conservation-Analysis/blob/main/README.md"
+HELP_LINK_COLOUR = "#3e87e4"  # Matches GitHub's link colour.
+# GitHub uses the system UI font, which is Segoe UI on Windows; the others are fallbacks.
+HELP_FONT_FAMILIES = ["Segoe UI", "Helvetica Neue", "Arial"]
+HELP_FONT_SIZE = 12  # Body text, in points; headings scale from it.
+HELP_DEFAULT_TITLE = "Paper Conservation Analysis - Help"  # Used if help.md has no # heading.
+README_DEFAULT_TITLE = "Paper Conservation Analysis - About"  # Used if README.md has no # heading.
+HELP_SECTION_GAP = 24  # Pixels left above a heading when jumping to it.
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QSize, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QFontDatabase,
-    QTextCursor,
+    QTextBlockFormat, QTextCursor, QTextFrameFormat, QTextLength, QTextTable,
 )
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -87,6 +103,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpacerItem,
     QSpinBox,
+    QSplitter,
     QStyle,
     QStyleOptionTab,
     QTabBar,
@@ -1482,12 +1499,16 @@ class PreviewSelectorScrollArea(QScrollArea):
 
 
 class HelpWindow(QWidget):
-    """A separate window that shows the Markdown help guide (docs/help.md)."""
+    """A separate window that shows a bundled Markdown file: the help guide (docs/help.md) or the README."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, path_getter=get_help_path, online_url=HELP_ONLINE_URL,
+                 default_title=HELP_DEFAULT_TITLE):
         super().__init__(parent, Qt.Window)
-        self.setWindowTitle("Paper Conservation Analysis — Help")
-        self.resize(760, 820)
+        self._path_getter = path_getter
+        self._online_url = online_url
+        self._default_title = default_title
+        self.setWindowTitle(default_title)  # Replaced by the file's first # heading when it loads.
+        self.resize(924, 645)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 8)
@@ -1499,37 +1520,79 @@ class HelpWindow(QWidget):
         self.browser.setOpenLinks(False)
         self.browser.anchorClicked.connect(self._open_link)
         self.browser.document().setDocumentMargin(24)
-        layout.addWidget(self.browser, 1)
+        help_font = QFont()
+        help_font.setFamilies(HELP_FONT_FAMILIES)
+        help_font.setPointSize(HELP_FONT_SIZE)
+        self.browser.document().setDefaultFont(help_font)
+        self.browser.verticalScrollBar().valueChanged.connect(self._highlight_current_section)
+
+        # Contents pane: main sections, with their sub-sections indented beneath them.
+        self.contents = QTreeWidget()
+        self.contents.setHeaderHidden(True)
+        self.contents.setRootIsDecorated(False)
+        self.contents.setItemsExpandable(False)
+        self.contents.setIndentation(14)
+        self.contents.setFrameShape(QFrame.NoFrame)
+        self.contents.setFocusPolicy(Qt.NoFocus)
+        contents_font = QFont()
+        contents_font.setFamilies(HELP_FONT_FAMILIES)
+        contents_font.setPointSize(HELP_FONT_SIZE - 2)
+        self.contents.setFont(contents_font)
+        self.contents.setStyleSheet(
+            "QTreeWidget { background: palette(window); padding: 16px 6px; }"
+            "QTreeWidget::item { padding: 3px 4px; }"
+            # No expand/collapse arrows: every level always shows, with indentation alone showing the nesting.
+            "QTreeWidget::branch { image: none; border-image: none; }"
+        )
+        self.contents.itemClicked.connect(self._contents_clicked)
+        self._sections = []  # (heading block, contents item), in document order
+        self._clicked_item = None
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.addWidget(self.contents)
+        splitter.addWidget(self.browser)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([220, 704])
+        splitter.setCollapsible(1, False)
+        layout.addWidget(splitter, 1)
 
         buttons = QHBoxLayout()
         buttons.setContentsMargins(12, 0, 12, 0)
-        top_button = QPushButton("Back to top")
-        top_button.clicked.connect(lambda: self.browser.verticalScrollBar().setValue(0))
         online_button = QPushButton("View online")
-        online_button.setToolTip("Open the latest version of this guide on GitHub.")
-        online_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(HELP_ONLINE_URL)))
+        online_button.setToolTip("Open the latest version of this page on GitHub.")
+        online_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._online_url)))
         close_button = QPushButton("Close")
         close_button.clicked.connect(self.close)
-        buttons.addWidget(top_button)
         buttons.addStretch(1)
         buttons.addWidget(online_button)
         buttons.addWidget(close_button)
         layout.addLayout(buttons)
 
     def load(self):
-        """(Re)read the help file, so edits show the next time the window is opened."""
-        path = get_help_path()
+        """(Re)read the file, so edits show the next time the window is opened."""
+        path = self._path_getter()
         try:
             text = path.read_text(encoding="utf-8")
+            missing = ""
         except OSError:
-            text = f"# Help unavailable\n\nThe help file could not be found at `{path}`.\n\nSee {HELP_ONLINE_URL}"
+            text = f"# {self._default_title}\n\nThe file could not be found at `{path}`.\n\nSee {self._online_url}"
+            missing = " not found"
+        try:
+            name = path.relative_to(get_bundled_path()).as_posix()
+        except ValueError:
+            name = path.name
+        self._file_name = name + missing  # Shown in brackets in the window title.
         document = self.browser.document()
         # Relative image paths in the Markdown (e.g. images/mask.png) are resolved from the docs folder.
         document.setBaseUrl(QUrl.fromLocalFile(str(path.parent) + "/"))
         scroll = self.browser.verticalScrollBar().value()
         self.browser.setMarkdown(text)
         self._add_heading_anchors()
+        self._add_spacing()
+        self._build_contents()
+        self._update_title()
         self.browser.verticalScrollBar().setValue(scroll)
+        self._highlight_current_section()
 
     @staticmethod
     def heading_slug(text):
@@ -1558,9 +1621,161 @@ class HelpWindow(QWidget):
                 cursor.mergeCharFormat(char_format)
             block = block.next()
 
+    def _update_title(self):
+        """Title the window with the file's first top-level (#) heading, followed by the file name in brackets."""
+        title = self._default_title
+        block = self.browser.document().begin()
+        while block.isValid():
+            if block.blockFormat().headingLevel() == 1 and block.text().strip():
+                title = block.text().strip()
+                break
+            block = block.next()
+        self.setWindowTitle(f"{title} ({self._file_name})")
+
+    def _build_contents(self):
+        """List the title (#), main (##) and sub (###) headings in the contents pane.
+
+        Each heading is indented one step per level below #, nested under the nearest higher-level heading
+        above it. # and ## headings are bold, and # titles a little larger.
+        """
+        self.contents.clear()
+        self._sections = []
+        self._clicked_item = None
+        parents = {}  # heading level -> the most recent item at that level
+        block = self.browser.document().begin()
+        while block.isValid():
+            level = block.blockFormat().headingLevel()
+            if level in (1, 2, 3) and block.text().strip():
+                anchors = block.begin().fragment().charFormat().anchorNames() if not block.begin().atEnd() else []
+                parent = next((parents[higher] for higher in range(level - 1, 0, -1) if higher in parents), None)
+                item = QTreeWidgetItem(parent if parent is not None else self.contents, [block.text()])
+                if level <= 2:
+                    font = item.font(0)
+                    font.setBold(True)
+                    if level == 1:
+                        font.setPointSize(font.pointSize() + 1)
+                    item.setFont(0, font)
+                parents[level] = item
+                for lower in [key for key in parents if key > level]:
+                    del parents[lower]  # A new heading ends the sections below it.
+                item.setData(0, Qt.UserRole, anchors[0] if anchors else "")
+                item.setToolTip(0, block.text())
+                self._sections.append((block, item))
+            block = block.next()
+        self.contents.expandAll()
+
+    def _contents_clicked(self, item):
+        anchor = item.data(0, Qt.UserRole)
+        if anchor:
+            # Sections near the end cannot scroll to the top, so the clicked entry stays highlighted there.
+            self._clicked_item = item
+            self.scroll_to_section(anchor)
+            self._set_current_item(item)
+
+    def _highlight_current_section(self):
+        """Highlight the last heading at or above the top of the view."""
+        if not self._sections:
+            return
+        scroll_bar = self.browser.verticalScrollBar()
+        if self._clicked_item is not None and scroll_bar.value() >= scroll_bar.maximum():
+            self._set_current_item(self._clicked_item)
+            return
+        self._clicked_item = None
+        layout = self.browser.document().documentLayout()
+        threshold = self.browser.verticalScrollBar().value() + HELP_SECTION_GAP + 2
+        current = None
+        for block, item in self._sections:
+            if layout.blockBoundingRect(block).top() > threshold:
+                break
+            current = item
+        self._set_current_item(current)
+
+    def _set_current_item(self, item):
+        blocked = self.contents.blockSignals(True)
+        if item is None:
+            self.contents.clearSelection()
+            self.contents.setCurrentItem(None)
+        else:
+            self.contents.setCurrentItem(item)
+            self.contents.scrollToItem(item)
+        self.contents.blockSignals(blocked)
+
+    def _add_spacing(self):
+        """Space the guide out so its sections stand apart; Qt's Markdown layout is otherwise very compact."""
+        document = self.browser.document()
+        palette = self.browser.palette()
+        base, text = palette.base().color(), palette.text().color()
+
+        def shade(amount):
+            return QColor(*(round(a * (1 - amount) + b * amount) for a, b in zip(base.getRgb()[:3], text.getRgb()[:3])))
+
+        link_colour = QColor(HELP_LINK_COLOUR)
+        block = document.begin()
+        while block.isValid():
+            level = block.blockFormat().headingLevel()
+            block_format = QTextBlockFormat()
+            if level == 1:
+                block_format.setBottomMargin(14)
+            elif level == 2:
+                # Each main section starts well clear of the section before it.
+                block_format.setTopMargin(34)
+                block_format.setBottomMargin(12)
+            elif level >= 3:
+                block_format.setTopMargin(22)
+                block_format.setBottomMargin(8)
+            elif block.textList() is not None:
+                block_format.setBottomMargin(4)
+            elif block.text().strip() and not QTextCursor(block).currentTable():
+                block_format.setBottomMargin(10)
+            if level or block.text().strip():
+                QTextCursor(block).mergeBlockFormat(block_format)
+            fragment_iter = block.begin()
+            while not fragment_iter.atEnd():
+                fragment = fragment_iter.fragment()
+                if fragment.isValid() and fragment.charFormat().anchorHref():
+                    cursor = QTextCursor(document)
+                    cursor.setPosition(fragment.position())
+                    cursor.setPosition(fragment.position() + fragment.length(), QTextCursor.KeepAnchor)
+                    link_format = fragment.charFormat()
+                    link_format.setForeground(link_colour)
+                    link_format.setFontUnderline(True)
+                    cursor.mergeCharFormat(link_format)
+                fragment_iter += 1
+            block = block.next()
+
+        for frame in document.rootFrame().childFrames():
+            if isinstance(frame, QTextTable):
+                table_format = frame.format()
+                table_format.setCellPadding(6)
+                table_format.setCellSpacing(0)
+                table_format.setBorderCollapse(True)
+                table_format.setBorder(1)
+                table_format.setBorderBrush(shade(0.25))
+                table_format.setTopMargin(4)
+                table_format.setBottomMargin(14)
+                table_format.setWidth(QTextLength(QTextLength.PercentageLength, 100))
+                frame.setFormat(table_format)
+                rule = shade(0.18)
+                for row in range(frame.rows()):
+                    for column in range(frame.columns()):
+                        cell = frame.cellAt(row, column)
+                        cell_format = cell.format().toTableCellFormat()
+                        # A line under each row.
+                        cell_format.setBottomBorder(1)
+                        cell_format.setBottomBorderBrush(rule)
+                        cell_format.setBottomBorderStyle(QTextFrameFormat.BorderStyle_Solid)
+                        cell.setFormat(cell_format)
+
+    def scroll_to_section(self, anchor):
+        """Scroll to a heading, leaving a gap above it rather than putting it hard against the top."""
+        self.browser.scrollToAnchor(anchor)
+        scroll_bar = self.browser.verticalScrollBar()
+        if scroll_bar.value() < scroll_bar.maximum():  # At the end of the guide there is nothing more to adjust.
+            scroll_bar.setValue(max(0, scroll_bar.value() - HELP_SECTION_GAP))
+
     def _open_link(self, url):
         if url.scheme() in ("", "file") and url.hasFragment() and not url.path().strip("/"):
-            self.browser.scrollToAnchor(url.fragment())
+            self.scroll_to_section(url.fragment())
         elif url.scheme() in ("http", "https", "mailto"):
             QDesktopServices.openUrl(url)
 
@@ -1640,6 +1855,7 @@ class MainWindow(QMainWindow):
         )
 
         self.help_window = None
+        self.readme_window = None
 
         # Create central widget with tab widget and unified progress bar at bottom
         central_widget = QWidget()
@@ -1736,16 +1952,32 @@ class MainWindow(QMainWindow):
         self._refresh_preview_box_sizes()
 
     def _make_help_button(self):
-        """Create the (i) button shown at the right of each tab's action bar."""
+        """Create the Help button shown at the right of each tab's action bar."""
         button = QToolButton()
         button.setObjectName("helpButton")
-        button.setText("ⓘ")
+        button.setText("Help")
         button.setAutoRaise(True)
         button.setCursor(Qt.PointingHandCursor)
+        # Never take keyboard focus: Qt would otherwise move focus here when switching tabs.
+        button.setFocusPolicy(Qt.NoFocus)
         button.setToolTip("Help for this tab")
         button.setAccessibleName("Help")
-        button.setStyleSheet("QToolButton { font-size: 18px; padding: 0px 4px; }")
+        button.setProperty("docSymbol", True)  # Styled by _action_bar_style, reapplied on light/dark theme changes.
         button.clicked.connect(lambda: self._show_help(self._help_section_for_tab(self.tab_widget.currentWidget())))
+        return button
+
+    def _make_readme_button(self):
+        """Create the About button, beside the Help button, that opens the README."""
+        button = QToolButton()
+        button.setObjectName("readmeButton")
+        button.setText("About")
+        button.setAutoRaise(True)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFocusPolicy(Qt.NoFocus)  # As for the Help button.
+        button.setToolTip("About this app (README)")
+        button.setAccessibleName("About")
+        button.setProperty("docSymbol", True)
+        button.clicked.connect(self._show_readme)
         return button
 
     def _help_section_for_tab(self, tab):
@@ -1761,17 +1993,33 @@ class MainWindow(QMainWindow):
     def _show_help(self, section=None):
         """Open the help guide at a section, or bring it to the front if it is already open."""
         if self.help_window is None:
-            self.help_window = HelpWindow(self)
-            icon_path = get_icon_path()
-            if icon_path:
-                self.help_window.setWindowIcon(QIcon(str(icon_path)))
-        self.help_window.load()
-        self.help_window.show()
-        self.help_window.raise_()
-        self.help_window.activateWindow()
+            self.help_window = self._make_document_window(get_help_path, HELP_ONLINE_URL, HELP_DEFAULT_TITLE)
+        self._open_document_window(self.help_window)
         if section:
             # Wait until the window has its final size, so the heading lands at the top of the view.
-            QTimer.singleShot(0, lambda: self.help_window.browser.scrollToAnchor(section))
+            QTimer.singleShot(0, lambda: self.help_window.scroll_to_section(section))
+
+    def _show_readme(self):
+        """Open the README, or bring it to the front if it is already open."""
+        if self.readme_window is None:
+            self.readme_window = self._make_document_window(get_readme_path, README_ONLINE_URL, README_DEFAULT_TITLE)
+        self._open_document_window(self.readme_window)
+
+    def _make_document_window(self, path_getter, online_url, default_title):
+        window = HelpWindow(self, path_getter, online_url, default_title)
+        icon_path = get_icon_path()
+        if icon_path:
+            window.setWindowIcon(QIcon(str(icon_path)))
+        return window
+
+    @staticmethod
+    def _open_document_window(window):
+        window.load()
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        # Headings only have positions once the window is shown, so set the contents highlight then.
+        QTimer.singleShot(0, window._highlight_current_section)
 
     def _begin_progress(self, thread, cancel, text):
         """Display and enable cancellation for the most recently started process."""
@@ -1818,8 +2066,8 @@ class MainWindow(QMainWindow):
         for child in widget.children():
             if not isinstance(child, QWidget):
                 continue
-            if child.objectName() == "helpButton":
-                continue  # Help is available on every tab, even before images are loaded.
+            if child.property("docSymbol"):
+                continue  # Help and README are available on every tab, even before images are loaded.
             if child.objectName() == "workflowActionBar":
                 self._apply_content_enabled(child, enabled)
             elif child.objectName() == "settingsScrollArea":
@@ -2483,6 +2731,7 @@ class MainWindow(QMainWindow):
         actions.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         bar_layout.addLayout(actions)
         bar_layout.addStretch(1)
+        bar_layout.addWidget(self._make_readme_button())
         bar_layout.addWidget(self._make_help_button())
         page_layout.addWidget(action_bar)
 
@@ -2550,7 +2799,18 @@ class MainWindow(QMainWindow):
         primary_background = blend(button_colour, highlight_colour, 0.4)
         primary_border = blend(button_colour, highlight_colour, 0.6)
         disabled_text = blend(window_colour, text_colour, 0.65)
+        # The Help and About buttons are plain text with no button frame; they fade to grey on hover,
+        # in light and dark themes.
+        help_normal = text_colour.name()
+        help_hover = blend(window_colour, text_colour, 0.5)
+        help_pressed = blend(window_colour, text_colour, 0.3)
         return (
+            "QFrame#workflowActionBar QToolButton[docSymbol=\"true\"] { font-weight: 600; padding: 2px 6px; "
+            f"border: none; background: transparent; color: {help_normal}; }}"
+            "QFrame#workflowActionBar QToolButton[docSymbol=\"true\"]:hover { "
+            f"color: {help_hover}; }}"
+            "QFrame#workflowActionBar QToolButton[docSymbol=\"true\"]:pressed { "
+            f"color: {help_pressed}; }}"
             "QFrame#workflowActionBar { background: palette(alternate-base); "
             "border-bottom: 1px solid palette(mid); }"
             "QFrame#workflowActionBar QPushButton { background: palette(button); "

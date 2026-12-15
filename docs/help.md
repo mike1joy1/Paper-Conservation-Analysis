@@ -1,4 +1,4 @@
-# Paper Conservation Analysis — Help
+# Paper Conservation Analysis - Help
 
 This app compares images of paper (with or without ink) taken before and after a conservation treatment, and reports how much the colour or surface has changed.
 
