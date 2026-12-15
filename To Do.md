@@ -92,7 +92,7 @@
 
 ## Phase 4: Testing & Validation (NEXT)
 - [x] Integration tests for before/after normal map workflows (done in Phase 3, see above)
-- [ ] Human manual UI testing of mode switching, tab transitions and layout (only scripted offscreen runs so far) *Agentic AI should not proceed until this has been manually marked as completed*
+- [x] Human manual UI testing of mode switching, tab transitions and layout (only scripted offscreen runs so far) *Agentic AI should not proceed until this has been manually marked as completed*
 - [ ] Human manual heatmap verification *Agentic AI should not proceed until this has been manually marked as completed*
 - [ ] Verify colormap display and export functionality
   - [ ] Heatmap PNG export uses the *current* palette for every metric; decide whether surface metrics
